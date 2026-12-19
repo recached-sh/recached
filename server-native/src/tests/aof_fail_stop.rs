@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const CHILD: &str = "RECACHED_FAIL_STOP_CHILD";
-const CHILD_TEST: &str = "tests::aof_fail_stop::fail_stop_child";
+pub(super) const CHILD: &str = "RECACHED_FAIL_STOP_CHILD";
+pub(super) const CHILD_TEST: &str = "tests::aof_fail_stop::fail_stop_child";
 
 /// The child: a real server, configured entirely from the environment.
 #[test]

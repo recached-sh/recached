@@ -2695,11 +2695,16 @@ pub(crate) async fn replay_aof_format(
     empty_is_timeless: bool,
 ) -> std::io::Result<ReplayedAof> {
     let mut recovered = RecoveredDedup::default();
+    let started = std::time::Instant::now();
     let bytes = match tokio::fs::read(path).await {
         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
         Ok(b) => b,
     };
+    // Progress and a summary for a long replay (6O-I9 PR-B1): a large AOF
+    // could take minutes with nothing in the log.
+    let mut progress = crate::replay_diag::ReplayProgress::new("scanning", bytes.len() as u64);
+    let mut next_progress = crate::replay_diag::PROGRESS_CHECK_BYTES;
 
     let mut replay_start = 0usize;
     let mut offset = 0;
@@ -2740,6 +2745,9 @@ pub(crate) async fn replay_aof_format(
                 let record_at = offset;
                 offset += consumed;
                 records += 1;
+                if offset >= next_progress {
+                    next_progress = progress.tick(offset, records);
+                }
                 let marker = checkpoint_marker(&value);
                 let control = marker.and_then(Control::of);
                 if records == 1
@@ -2992,6 +3000,11 @@ pub(crate) async fn replay_aof_format(
     let mut offset = replay_start;
     // Nothing of an incomplete transaction at the tail is applied.
     let replay_end = discard_from.map_or(bytes.len(), |(at, _)| at);
+    let mut progress = crate::replay_diag::ReplayProgress::new(
+        "applying",
+        replay_end.saturating_sub(replay_start) as u64,
+    );
+    let mut next_progress = replay_start + crate::replay_diag::PROGRESS_CHECK_BYTES;
     // Restored on every return, an error included.
     struct Follower<'s>(&'s KeyValueStore, bool);
     impl Drop for Follower<'_> {
@@ -3063,6 +3076,9 @@ pub(crate) async fn replay_aof_format(
                 }
                 ephemeral.observe(&cmd, &response, claimable);
                 replayed += 1;
+                if offset >= next_progress {
+                    next_progress = replay_start + progress.tick(offset - replay_start, replayed);
+                }
             }
             Err(e) if e.is_incomplete() => {
                 warn!("Ignoring incomplete AOF tail at offset {}", offset);
@@ -3088,9 +3104,7 @@ pub(crate) async fn replay_aof_format(
             "AOF replay clamped {clamped} deadline(s) past i64::MAX, written before 6O-F, to i64::MAX"
         );
     }
-    if replayed > 0 {
-        info!("AOF replayed: {} commands ← {:?}", replayed, path);
-    }
+    crate::replay_diag::log_summary(path, replayed, bytes.len() as u64, started.elapsed());
     // The torn record is cut off, not just skipped. The AOF is appended to
     // from here on, so leaving the fragment in place put every later write
     // behind it, and the next startup refused the file as corrupted. The
