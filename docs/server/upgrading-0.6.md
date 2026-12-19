@@ -171,6 +171,20 @@ capacity from your own load test, not from these figures.
 
 ## Behaviour changes
 
+- **Replicas autosave.** A replica now counts the writes it applies as changes, so its own
+  `RECACHED_SAVE` / `RECACHED_SAVE_INTERVAL` (900 s by default) applies to it: it writes a snapshot
+  and truncates its AOF once per interval, pausing the applying of its primary's writes for the
+  checkpoint's duration. Before, its AOF grew until its next full synchronization. To keep a replica
+  from saving, set `RECACHED_SAVE_INTERVAL=0` on it. See
+  [Persistence on replicas](/server/operations#persistence-on-replicas).
+- **Reconnect and retry pacing.** A replica waits 1–2 s to 30 s after a link failure, and 5–10 s to
+  300 s after a failure of its own persistence or a refusal by its primary; before, it retried every
+  2 s after any failure that followed a connect. A failed autosave is retried after 5–10 s, doubling to 300 s,
+  instead of every second. See [Replica reconnects and retries](/server/operations#replica-reconnects-and-retries).
+- **Log lines.** Repeated persistence failures are logged once per operation per 10 s, with a
+  summary of the rest; the metrics count every one. Checkpoint results and replica-link lines are
+  written by a dedicated thread and may appear a moment after the event. See
+  [Log output](/server/operations#log-output).
 - `HSET` with a field named twice in one command counts it once, as Redis does: `HSET k f a f b`
   on a new key now replies `1` (it replied `2`). The stored value is unchanged — the last one.
 
