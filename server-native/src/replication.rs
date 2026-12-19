@@ -167,6 +167,18 @@ pub(crate) struct ReplHub {
     /// Notified by `REPLICAOF NO ONE`: a replica waiting out a long
     /// back-off stops following at once, not when it wakes.
     pub(crate) promoted: tokio::sync::Notify,
+    /// On a replica: when its last full synchronization was installed, in
+    /// Unix seconds; 0 if never. The autosave clock starts there too (6O-I9
+    /// A1-b): a replica without an AOF writes no files at a full sync, so
+    /// `last_save` alone would make its first replicated write after one
+    /// due at once, while it still applies the read-ahead.
+    pub(crate) last_full_sync: AtomicI64,
+    /// On a replica: its memory holds part of a replicated transaction that
+    /// failed to apply (a prefix its primary's other copies do not have),
+    /// until its next full synchronization replaces it. Its autosave does
+    /// not run meanwhile, so the torn keyspace is never written as a
+    /// checkpoint (6O-I9 review A, F6).
+    pub(crate) diverged: AtomicBool,
     /// On a replica: the state of its link to the primary, for `INFO`
     /// (6O-I9 C-6).
     pub(crate) link: ReplicaLink,
@@ -712,6 +724,8 @@ impl ReplHub {
             upstream_expirylog: AtomicBool::new(false),
             retry: RetryState::default(),
             promoted: tokio::sync::Notify::new(),
+            last_full_sync: AtomicI64::new(0),
+            diverged: AtomicBool::new(false),
             link: ReplicaLink::default(),
             #[cfg(test)]
             test_old_primary: AtomicBool::new(false),
@@ -3041,6 +3055,13 @@ where
                     format!("checkpoint after a full synchronization failed: {error}"),
                 ));
             }
+            // The autosave clock restarts at the install (6O-I9 A1-b), and
+            // a keyspace torn by a failed group is gone.
+            state
+                .replicas
+                .last_full_sync
+                .store(now_unix_secs(), Ordering::Release);
+            state.replicas.diverged.store(false, Ordering::Release);
             // Resumable from here: a disconnect after the checkpoint
             // resumes partially from the primary's backlog (R2-4).
             resume.run_id = primary_run_id.clone();
@@ -3620,6 +3641,7 @@ async fn apply_repl_group(
         if state.aof.is_some() {
             state.record_internal_failure("replica_transaction");
         }
+        state.replicas.diverged.store(true, Ordering::Release);
         let sub_replicas = state.replicas.reset_stream();
         let clients = tx.invalidate_all();
         notify_keyspace_replaced(watches, store).await;
@@ -3644,7 +3666,9 @@ async fn apply_repl_group(
     } else {
         Vec::new()
     };
+    let applied = u64::try_from(members.len()).unwrap_or(u64::MAX);
     state.on_group_logged(members).await;
+    count_replicated(store, applied);
     notify_replicated_group(watches, store, &commands, &removes).await;
     for (at, bytes) in &pushes {
         push_replicated(tx, &commands[*at], bytes);
@@ -3784,6 +3808,7 @@ async fn apply_repl_frame(
                 .await;
             still_following(state)?;
             state.log_dedup_outcome(&client, id, Some(&error)).await;
+            count_replicated(store, 1);
             state.remember_dedup_refusal(&client, id, &error);
             return Ok(());
         }
@@ -3794,6 +3819,7 @@ async fn apply_repl_frame(
                 .await;
             still_following(state)?;
             state.log_dedup_outcome(&client, id, None).await;
+            count_replicated(store, 1);
             state.commit_dedup(&client, id);
             return Ok(());
         }
@@ -3823,6 +3849,7 @@ async fn apply_repl_frame(
     // is told of a write only once it is in this node's AOF and replication
     // stream.
     state.on_write(bytes).await;
+    count_replicated(store, 1);
     notify_write(watches, &cmd, store).await;
     // Built only when a browser is a candidate for it: the push copies the
     // frame, which every replicated write paid for even with no WebSocket
@@ -3834,6 +3861,43 @@ async fn apply_repl_frame(
     // this replica no longer makes itself.
     push_replicated(tx, &cmd, bytes);
     Ok(())
+}
+
+/// Count `records` replicated records this replica has applied and logged
+/// as changes since its last checkpoint (6O-I9 A1).
+///
+/// Before, a replica applied its primary's writes without counting them,
+/// so `dirty_count()` stayed 0 from one full sync to the next: its
+/// autosave never fired, and its AOF grew until the next full sync, which
+/// a restart then had to replay whole. With them counted, on a replica
+/// `dirty_count()` is the number of replicated records it has applied
+/// since its last checkpoint: each data record (a transaction's members,
+/// not its `TXN-BEGIN`/`TXN-COMMIT` markers) and each DEDUP mark or
+/// refusal, whether or not it has an AOF to append them to. That is what
+/// a checkpoint compacts, and its own `RECACHED_SAVE` rules govern it as on
+/// a primary. A primary's writes
+/// count through `record_metrics`; this path is a replica's only, so
+/// nothing is counted twice.
+///
+/// A loop over `mark_dirty`, not a new store API: one relaxed atomic add
+/// per record, on the replica's single applier.
+fn count_replicated(store: &KeyValueStore, records: u64) {
+    for _ in 0..records {
+        store.mark_dirty();
+    }
+}
+
+/// Test-only: [`apply_repl_group`], for driving a replica with a crafted
+/// transaction group.
+#[cfg(test)]
+pub(crate) async fn apply_repl_group_for_tests(
+    store: &KeyValueStore,
+    state: &ServerState,
+    tx: &SyncTx,
+    watches: &WatchRegistry,
+    frames: Vec<Vec<u8>>,
+) -> std::io::Result<()> {
+    apply_repl_group(store, state, tx, watches, frames).await
 }
 
 /// Test-only: [`apply_repl_frame`], for driving a replica with crafted frames.
@@ -3922,6 +3986,7 @@ async fn apply_dedup_envelope(
     // before the frame was appended), then announced, then pushed, as for a
     // bare replicated write.
     state.on_write_identified(&bare, Some((client, id))).await;
+    count_replicated(store, 1);
     state.commit_dedup(client, id);
     notify_write(watches, &cmd, store).await;
     if tx.would_route(&cmd) {

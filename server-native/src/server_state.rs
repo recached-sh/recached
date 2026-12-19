@@ -168,21 +168,52 @@ impl AutosavePacing {
 
 /// Whether an autosave is due at `now` (Unix seconds): some change since
 /// the last checkpoint, and a `RECACHED_SAVE` condition met.
+///
+/// Time counts from the later of the last checkpoint and, on a replica,
+/// the last full synchronization it installed (6O-I9 A1-b): a full sync
+/// replaced the keyspace, and a replica without an AOF wrote no files for
+/// it, so its old `last_save` says nothing about how much a save would now
+/// cover.
 pub(crate) fn autosave_due(
     now: i64,
     last_save: i64,
+    last_full_sync: i64,
     dirty: u64,
     conditions: &[SaveCondition],
 ) -> bool {
-    let elapsed = u64::try_from(now.saturating_sub(last_save)).unwrap_or(0);
+    let since = last_save.max(last_full_sync);
+    let elapsed = u64::try_from(now.saturating_sub(since)).unwrap_or(0);
     dirty > 0
         && conditions
             .iter()
             .any(|c| elapsed >= c.secs && dirty >= c.changes)
 }
 
-/// The autosave task: every second, a checkpoint when [`autosave_due`] and
-/// its retry pacing allows (6O-I9 C-3).
+/// Whether an autosave is due on this node now: [`autosave_due`], and not
+/// a replica whose memory holds part of a failed replicated transaction
+/// (its next full synchronization replaces it).
+pub(crate) fn autosave_due_now(
+    state: &ServerState,
+    store: &KeyValueStore,
+    conditions: &[SaveCondition],
+) -> bool {
+    if state.is_replica() && state.replicas.diverged.load(Ordering::Acquire) {
+        return false;
+    }
+    autosave_due(
+        now_unix_secs(),
+        state.snap.last_save.load(Ordering::Relaxed),
+        state.replicas.last_full_sync.load(Ordering::Acquire),
+        store.dirty_count(),
+        conditions,
+    )
+}
+
+/// The autosave task: every second, a checkpoint when
+/// [`autosave_due_now`] and its retry pacing allows (6O-I9 A1, C-3). Runs
+/// on every node; on a replica its changes are the replicated records it
+/// applied. The condition is checked again under `save_lock` and the
+/// barrier: a full sync installed meanwhile may have checkpointed already.
 pub(crate) async fn run_autosave(
     store: Arc<KeyValueStore>,
     state: Arc<ServerState>,
@@ -202,12 +233,16 @@ pub(crate) async fn run_autosave(
             .retry
             .autosave_not_before_ms
             .store(0, Ordering::Release);
-        if !autosave_due(now_unix_secs(), last_save, store.dirty_count(), &conditions) {
+        if !autosave_due_now(&state, &store, &conditions) {
             continue;
         }
-        match state.save(&store).await {
-            Ok(()) => pacing.succeeded(state.snap.last_save.load(Ordering::Relaxed)),
-            Err(_) => {
+        match state
+            .save_if(&store, || autosave_due_now(&state, &store, &conditions))
+            .await
+        {
+            None => {}
+            Some(Ok(())) => pacing.succeeded(state.snap.last_save.load(Ordering::Relaxed)),
+            Some(Err(_)) => {
                 let jitter = rand::Rng::random::<f64>(&mut rand::rng());
                 let not_before = pacing.failed(mono_ms(), jitter);
                 state
@@ -1251,6 +1286,32 @@ impl ServerState {
         };
         report.emit();
         result
+    }
+
+    /// [`save`](Self::save) if `due` still holds once `save_lock` and the
+    /// all-write barrier are held; `None` when it no longer does. Checked
+    /// under the barrier: a replicated group that fails while it is being
+    /// taken marks the replica diverged before it releases its stripes
+    /// (6O-I9 review A, round 2).
+    pub(crate) async fn save_if(
+        &self,
+        store: &KeyValueStore,
+        due: impl FnOnce() -> bool,
+    ) -> Option<std::io::Result<()>> {
+        let mut report = crate::oplog::Deferred::default();
+        let result = {
+            let _save = self.save_lock.lock().await;
+            #[cfg(test)]
+            let _mark = crate::oplog::BarrierMark::new();
+            let _writes = self.replicas.lock_all_writes().await;
+            if !due() {
+                return None;
+            }
+            self.checkpoint_locked(store, &mut report).await
+        };
+        // Reported once both locks are released (6O-I9 C-8a).
+        report.emit();
+        Some(result)
     }
 
     /// Whether this node writes its AOF in the expiry-log format (6O-H):
