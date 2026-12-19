@@ -45,7 +45,12 @@ Traffic metrics are event-driven:
 | `recached_snapshot_duration_seconds` | histogram | — | Time a checkpoint holds the save and all-write barriers. |
 | `recached_last_successful_save_timestamp_seconds` | gauge | — | Unix timestamp of the last successful checkpoint. |
 | `recached_last_save_age_seconds` | gauge | — | Seconds since the last successful checkpoint. |
-| `recached_aof_bytes` | gauge | — | Current AOF file size when AOF is enabled. |
+| `recached_aof_bytes` | gauge | — | Current AOF file size when AOF is enabled. A restart needs at least this much memory on top of the dataset; see [AOF replay memory](#aof-replay-memory). |
+| `recached_log_suppressed_total` | counter | `operation` | Repeated failure lines not written because the first one of their 10-second window was *(0.6)*. The failure itself is still counted in `recached_persistence_errors_total`; see [Log output](#log-output). |
+| `recached_log_dropped_total` | counter | — | Persistence and replica-link log lines dropped because log output was blocked and their queue (4,096 lines) was full *(0.6)*. Anything above zero means stdout stopped being read. |
+| `recached_replica_link_up` | gauge | — | On a replica: `1` while its link to the primary streams, `0` while it is down or synchronizing *(0.6)*. |
+| `recached_replica_backoff_seconds` | gauge | — | On a replica waiting to reconnect: the delay it is waiting out; `0` otherwise *(0.6)*. |
+| `recached_replica_reconnects_total` | counter | `class` | A replica's failed attempts to follow its primary, by class: `transport`, `local`, `protocol` *(0.6)*. See [Replica reconnects and retries](#replica-reconnects-and-retries). |
 | `recached_notification_overflows_total` | counter | — | WebSocket WATCH/QSUB clients disconnected because their bounded notification queue filled. A TCP `WATCH` never overflows *(0.6)*. |
 | `recached_replica_full_resync_total` | counter | — | Full snapshots this replica installed (its first sync included). Each one closes its WebSocket clients with `4001` so they rebuild from the new keyspace; partial resynchronisations are not counted. |
 | `recached_sync_lag_disconnects_total` | counter | — | WebSocket sync clients closed (code `4001`) because they fell behind the mutation fan-out far enough to miss frames, or because their replica fully resynchronised. They reconnect and resynchronise via `qstate`, so this is a backpressure signal, not data loss — but a sustained rate means clients cannot drain as fast as you are writing. |
@@ -137,6 +142,10 @@ Thresholds are starting points — tune to your traffic.
 | Replica falling behind | `recached_replication_lag_frames` > 1000 for 5m | The standby is not keeping up; a failover now would lose those writes. |
 | Persistence unhealthy | `recached_persistence_healthy == 0` | Writes are being refused after an AOF or checkpoint failure. Fix storage, then run `SAVE`. |
 | Save stalled | high `recached_snapshot_duration_seconds` or rising `recached_last_save_age_seconds` | Checkpoints pause writers and may be blocked on storage. |
+| Replica link down | `recached_replica_link_up == 0` for 1m on a replica | The replica is not following; `INFO replication` says why (`recached_replica_last_error`, `_last_error_class`). |
+| Replica failing locally | increase in `recached_replica_reconnects_total{class="local"}` | The replica's own disk or files are failing its full syncs; it retries every 5–300 s until they are fixed. |
+| Restart would not fit | `recached_aof_bytes` + process RSS > 80% of the memory limit | The next unclean restart may be killed while it replays the AOF. Run `SAVE`, or tighten `RECACHED_SAVE`. |
+| Log output blocked | increase in `recached_log_dropped_total` | Nothing is reading stdout. Lines are being dropped, and other log calls may be stalling the threads that make them. |
 | Slow consumers | increase in either overflow counter | A pub/sub, WATCH, or QSUB client cannot drain its bounded queue. |
 
 ## Health checking
@@ -238,6 +247,159 @@ start it — both load at boot. There is **no import path from a Redis RDB file*
 
 If AOF is enabled, the AOF replays on top of the snapshot. Losing the AOF while keeping the snapshot
 costs you every write since the last save.
+
+## Persistence on replicas
+
+*(0.6)* A replica counts every write it applies from its primary as a change, so it autosaves under
+its own `RECACHED_SAVE` / `RECACHED_SAVE_INTERVAL`, as a primary does, and its AOF stays bounded by its
+save interval. Before, a replica never counted those writes: its autosave never ran, and its AOF grew
+until the next full synchronization, which a crash or a stop that timed out then had to replay
+whole. `INFO persistence rdb_changes_since_last_save` now reports the replicated writes since the
+replica's last checkpoint.
+
+- The autosave clock starts at the later of the last checkpoint and the last full synchronization
+  the replica installed: a replica without an AOF writes no files when it synchronizes, so it saves
+  one interval after its first replicated write, not at once.
+- A checkpoint on a replica pauses the applying of its primary's writes for as long as the
+  checkpoint takes (reads continue). The replica keeps reading its link meanwhile, up to 64 MiB, so a
+  short pause does not reach the primary. Watch `recached_snapshot_duration_seconds` at your dataset
+  size, and choose the interval accordingly: each checkpoint is one such pause.
+- A checkpoint also needs memory: a copy of the keyspace and its serialized form, on top of the
+  dataset. Budget at least 2.25 × the process's steady RSS on any node that saves (see the guideline
+  below).
+- Every restart of a replica whose primary is reachable takes a full synchronization (its resume
+  point is held in memory only). Its own files matter before that first synchronization, or when its
+  primary is gone and it must be promoted from them.
+- `SAVE` and `BGSAVE` work on a replica and write the same checkpoint.
+- A replicated transaction that fails part-way on a replica leaves a prefix in its memory that its
+  primary's other copies do not have; the replica then resynchronizes in full. Until that full
+  synchronization replaces its keyspace, its autosave does not run, so the torn state is never
+  written as a checkpoint.
+
+## AOF replay memory
+
+At startup the snapshot is loaded first, then the AOF is replayed on top of it. Replay reads the
+whole file into memory before it applies it, so a restart needs memory for **the AOF's logical size
+plus the loaded dataset**. A node started where that does not fit is killed by the kernel while it
+reads the file.
+
+For every node with an AOF, primary or replica, size the memory available to the process as:
+
+```
+memory ≥ max( AOF logical size + RSS,
+              1.9 × RSS   if it has a snapshot,
+              2.25 × RSS  if it saves )
+         + 10% + 256 MiB
+```
+
+- **AOF logical size** is the file's size in bytes (`stat -c %s`, `ls -l`), not its usage on disk
+  (`du`): a compressing filesystem can store it several times smaller. Its worst case is its size
+  just before a checkpoint, about the AOF write rate × the longest save interval that applies at that
+  rate.
+- **RSS** is the process's resident size with the dataset loaded, after a restart or while running.
+  It is not `INFO memory used_memory`, which leaves out table and allocator overhead and can be well
+  under half of it for many small keys.
+- The 1.9 × (loading a snapshot) and 2.25 × (a checkpoint while running) factors were measured with
+  millions of small keys. Measure them on your own dataset before you rely on them: larger values make
+  the snapshot a larger share of RSS.
+
+Example: a node writing 14 MB of AOF a second (about 1,800 transactions of 100 `SET`s each) holds
+12.6 GB of AOF after the default 900 s interval, so its restart needs about 13 GB for a dataset of a
+few tens of megabytes. With `RECACHED_SAVE=900:1,300:100,60:10000` the AOF stays near 0.85 GB.
+
+What the log shows *(0.6)*:
+
+- **Before** the snapshot or the AOF is read: `AOF replay preflight:` with both files' sizes and the
+  memory this process may use (its cgroup's `memory.max` less what it uses, and the host's
+  `MemAvailable` plus free swap). When the files take more than 80% of it, a warning,
+  `AOF replay needs about …`, names the remedies below. It is a warning only: the server still
+  starts, because the estimate cannot see page cache or overcommit.
+- **During** replay, at most every 10 s: `AOF replay scanning:` / `AOF replay applying:` with bytes and
+  records done, the rate and the RSS.
+- **After** it: `AOF replayed: N commands ← … (size in seconds, peak RSS …)`, and, after a large file,
+  a reminder that a restart does not compact it.
+
+If the process is killed while it loads, its exit status is 137 (`SIGKILL`) and the kernel log has
+the reason (`Memory cgroup out of memory: Killed process …`). The preflight warning is the server's
+last line. A service manager that restarts on failure restarts it into the same kill every time:
+use one of the procedures below.
+
+### Recovering from a large AOF
+
+- **A replica whose primary is reachable:** stop it, move its AOF, snapshot and the snapshot's
+  `.dedup` sidecars aside, and start it again as a replica. It takes a full synchronization from its
+  primary, which it would have taken anyway, and needs only the memory of a full synchronization.
+- **Any node that must recover from its own AOF** (a primary, or a replica whose primary is gone):
+  start it once where it has enough memory (a higher memory limit, a larger host, or temporary swap:
+  replay is sequential, so swap is slow but works), then run `SAVE` at once. The AOF is truncated,
+  and the next start needs only the snapshot.
+- **Never truncate or edit the AOF by hand.** That loses writes that were acknowledged.
+
+### Save intervals and stop timeouts
+
+- **Size the save interval for restart memory.** On a node that writes fast, add a short clause so
+  the AOF between checkpoints stays inside the memory budget, for example
+  `RECACHED_SAVE=900:1,300:100,60:10000`. Each checkpoint pauses writes on a primary, and applying on
+  a replica, for its duration.
+- **Give a stop enough time for the final save.** `SIGTERM` (and Ctrl-C) runs a last checkpoint,
+  which truncates the AOF. A stop that is cut short ends in `SIGKILL` and leaves the whole AOF for the
+  next start. Allow for the checkpoint's duration at your dataset size: systemd `TimeoutStopSec`,
+  `docker stop -t` or Compose `stop_grace_period` (10 s by default), Kubernetes
+  `terminationGracePeriodSeconds`.
+
+## Log output
+
+Recached logs to stdout. Two kinds of line behave differently *(0.6)*:
+
+- **Persistence and replica-link lines** (checkpoint results, AOF write failures, a replica's
+  connections, full syncs and errors) are handed to a dedicated thread and are never written while a
+  checkpoint holds the write barrier. If stdout stops being read, they queue (up to 4,096 lines),
+  then are dropped and counted in `recached_log_dropped_total`; the next line written says how many.
+  A shutdown waits up to 5 s for them.
+- **Every other line** is still written by the thread that logs it, and waits for stdout like any
+  write. Send stdout to a reader that keeps up (journald, the container runtime's log driver). Do not
+  send it to a file on the data disk, or to a pipe that can stop being read: on a node with one
+  worker thread, one blocked line stops it.
+
+A failure that repeats per write (a full disk failing every AOF append) is logged once per
+operation per 10 s: the first in full, then `<operation>: N more failure(s) in the last 10 s (last
+error: …)`, and `<operation>: succeeded again after N failure(s) over T s` once it recovers. The
+failure counters still count every failure; `recached_log_suppressed_total` counts the lines not
+written. A checkpoint's result and the `appendfsync always` stop are never limited.
+
+## Replica reconnects and retries
+
+*(0.6)* A replica waits before it reconnects, for a time set by why the last attempt failed:
+
+| Class | Causes | First wait | Then | Ends when |
+|---|---|---|---|---|
+| `transport` | the link: refused, reset, closed, timed out, TLS, the primary's queue limit | 1–2 s | doubles, up to 30 s | a link streams for 60 s |
+| `local` | this replica's own persistence: its full sync's checkpoint failed, or a replicated transaction failed to apply | 5–10 s | doubles, up to 300 s | any checkpoint succeeds |
+| `protocol` | the primary refused this replica (password, mode), or sent what it cannot follow | 5–10 s | doubles, up to 300 s | a synchronization completes |
+
+Each wait is drawn at random from the upper half of its value, so replicas that failed together do
+not retry in lock step. A replica whose disk keeps failing therefore asks its primary for a full
+synchronization (a snapshot taken under the primary's write barrier) at most every few minutes,
+not every 2 s as before. An isolated disconnect of a healthy link still reconnects within 2 s.
+`REPLICAOF NO ONE` takes effect at once, also during a long wait.
+
+A failed autosave, on any node, is retried after 5–10 s, then 10–20 s, doubling up to 300 s,
+jittered the same way; before, it was retried every second, each time pausing writes for a whole
+checkpoint. Any successful checkpoint ends the wait. `SAVE`, `BGSAVE` and the shutdown save are never
+delayed. A failed checkpoint refuses writes with `MISCONF` until one succeeds: once storage is fixed,
+run `SAVE` to recover at once rather than wait for the paced autosave
+(`recached_autosave_next_attempt_s` says how long that is).
+
+A failure that the next attempt would repeat backs off even when the attempt got far: a replica whose
+synchronizations complete and are then rejected the same way, or whose install checkpoints before a
+replicated transaction fails, still waits longer each time. Errors from the operating system or the
+TLS layer count as `transport`, whatever they say.
+
+`INFO replication` on a replica shows the link and the wait: `master_link_status`,
+`master_last_io_seconds_ago`, `master_sync_in_progress`, `master_link_down_since_seconds`,
+`recached_replica_last_error`, `recached_replica_last_error_class`, `recached_replica_sync_attempts`
+and `recached_replica_next_retry_ms`. `INFO persistence` shows `recached_autosave_next_attempt_s` while
+a failed autosave waits, and Redis's `rdb_last_bgsave_status` and `aof_last_write_status`.
 
 ## Upgrades
 

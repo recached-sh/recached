@@ -78,6 +78,14 @@ traffic you believed was encrypted was not. If you are on an older version, veri
 assume: a `rediss://` client should connect and a plaintext client should be refused. See
 [Security → Transport encryption](/server/security#transport-encryption).
 
+### A replica keeps reconnecting
+
+`INFO replication` on the replica says why: `recached_replica_last_error` and
+`recached_replica_last_error_class`. `transport` is the link (it retries within seconds); `local` is
+its own disk or files failing its full sync (fix storage: it retries every 5–300 s and recovers on
+its own); `protocol` is the primary refusing it (password, version, `RECACHED_REPL_DEDUP`). See
+[Operations → Replica reconnects and retries](/server/operations#replica-reconnects-and-retries).
+
 ### A replica is connected but falling behind
 
 `recached_replication_lag_frames` counts frames sent but not acknowledged by the furthest-behind
@@ -224,6 +232,27 @@ BroadcastChannel is same-origin. Tabs must share protocol, host, and port. It al
 browser profiles, containers, or incognito boundaries.
 
 ## Data & persistence
+
+### The server is killed while it starts (exit status 137)
+
+A start that replays a large AOF needs memory for the whole file on top of the dataset, and the
+kernel kills a process that does not fit while it reads the file. The kernel log names it
+(`Memory cgroup out of memory: Killed process …`), and since 0.6 the server's last line is a
+preflight warning, `AOF replay needs about …`, written before the read. A service manager that
+restarts on failure restarts it into the same kill.
+
+Give it the memory once and run `SAVE` as soon as it serves, or, on a replica whose primary is
+reachable, move its AOF and snapshot aside so it resynchronizes. See
+[Operations → AOF replay memory](/server/operations#aof-replay-memory) for the sizing rule and both
+procedures.
+
+### A replica's AOF keeps growing
+
+Before 0.6 a replica never autosaved: its AOF grew until its next full synchronization. Since 0.6 it
+autosaves under its own `RECACHED_SAVE`; check that it is set on the replica (and not
+`RECACHED_SAVE_INTERVAL=0`), and that `INFO persistence rdb_last_bgsave_status` is `ok`. On older
+versions, send the replica `SAVE` on a schedule, or run replicas that are never promoted without an
+AOF. See [Operations → Persistence on replicas](/server/operations#persistence-on-replicas).
 
 ### Data disappeared after restart
 
