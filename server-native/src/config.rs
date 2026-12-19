@@ -119,6 +119,11 @@ pub(crate) const MAX_AUTH_FAILURES: u32 = 5;
 
 pub(crate) const EVICTION_INTERVAL_SECS: u64 = 1;
 
+/// How long shutdown waits for relayed log lines to be written (6O-I9
+/// C-8a). Bounded: a log reader that stopped must not keep the process
+/// from exiting after its final save.
+pub(crate) const SHUTDOWN_LOG_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Volatile keys one active-expiry chunk examines.
 pub(crate) const EXPIRY_CHUNK: usize = 256;
 

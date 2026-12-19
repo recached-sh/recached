@@ -1084,6 +1084,7 @@ mod eviction_propagation_tests {
             save_lock: tokio::sync::Mutex::new(()),
             persistence_healthy: AtomicBool::new(true),
             persistence_failures: AtomicU64::new(0),
+            reports: PersistenceReports::default(),
         };
         let store = KeyValueStore::with_config(Some(1), None, EvictionPolicy::AllKeysRandom);
         let tx = SyncRouter::new(8);
@@ -1137,6 +1138,7 @@ mod eviction_propagation_tests {
             save_lock: tokio::sync::Mutex::new(()),
             persistence_healthy: AtomicBool::new(true),
             persistence_failures: AtomicU64::new(0),
+            reports: PersistenceReports::default(),
         };
         let store = KeyValueStore::with_config(Some(1), None, EvictionPolicy::AllKeysRandom);
         let tx = SyncRouter::new(8);

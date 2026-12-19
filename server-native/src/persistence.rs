@@ -124,15 +124,19 @@ pub(crate) async fn save_snapshot(
     aof_checkpoint: u64,
 ) -> std::io::Result<()> {
     let entries = store.snapshot();
-    save_snapshot_entries(entries, cfg, aof_checkpoint).await
+    save_snapshot_entries(entries, cfg, aof_checkpoint)
+        .await
+        .map(|_| ())
 }
 
+/// Write `entries` as the snapshot; returns its size in bytes. Logs
+/// nothing: the checkpoint reports it once the barrier is released (6O-I9
+/// C-8a).
 pub(crate) async fn save_snapshot_entries(
     entries: Vec<SnapshotEntry>,
     cfg: &SnapshotConfig,
     aof_checkpoint: u64,
-) -> std::io::Result<()> {
-    let count = entries.len();
+) -> std::io::Result<u64> {
     let tmp = temp_sibling(&cfg.path, "snap");
     let bytes = rmp_serde::to_vec(&SnapshotFile {
         version: 1,
@@ -149,18 +153,19 @@ pub(crate) async fn save_snapshot_entries(
         return Err(error);
     }
     sync_parent_dir(&cfg.path).await?;
-    info!("Snapshot saved: {} entries → {:?}", count, cfg.path);
-    Ok(())
+    Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
 }
 
 /// [`save_snapshot_entries`] for entries already serialized (a replica's
 /// full synchronization payload, `rmp_serde` of `Vec<SnapshotEntry>`): the
-/// snapshot file is the envelope around those bytes, unchanged.
+/// snapshot file is the envelope around those bytes, unchanged. Returns
+/// the file's size in bytes, and logs nothing (see
+/// [`save_snapshot_entries`]).
 pub(crate) async fn save_snapshot_payload(
     payload: &[u8],
     cfg: &SnapshotConfig,
     aof_checkpoint: u64,
-) -> std::io::Result<()> {
+) -> std::io::Result<u64> {
     let mut bytes = rmp_serde::to_vec(&SnapshotFile {
         version: 1,
         aof_checkpoint,
@@ -185,11 +190,7 @@ pub(crate) async fn save_snapshot_payload(
         return Err(error);
     }
     sync_parent_dir(&cfg.path).await?;
-    info!(
-        "Snapshot saved from a full synchronization → {:?}",
-        cfg.path
-    );
-    Ok(())
+    Ok(u64::try_from(bytes.len() + payload.len()).unwrap_or(u64::MAX))
 }
 
 pub(crate) async fn load_snapshot_checkpoint(
@@ -391,6 +392,14 @@ struct AofShared {
     stopped: std::sync::atomic::AtomicBool,
     /// What [`AofShared::fail_stop`] does after latching `stopped`.
     on_fail_stop: FailStop,
+    /// Set by a failed write or fsync, cleared by the next successful
+    /// write (`aof_last_write_status`, 6O-I9 C-6).
+    write_failed: std::sync::atomic::AtomicBool,
+    /// The writer's own failure lines (a torn write cut back, a fragment
+    /// it could not remove), rate limited and relayed (6O-I9 C-5, C-8):
+    /// a batch can be performed on an async worker, under the queue's
+    /// `busy` hand-off, and every write waits for it.
+    reports: crate::oplog::LogLimiter,
     /// Failures to inject into the next batches' writes, oldest first.
     #[cfg(test)]
     faults: std::sync::Mutex<VecDeque<AofFault>>,
@@ -953,9 +962,15 @@ fn group_markers(frames: &[&[u8]]) -> Option<GroupMarkers> {
             })
         }
         _ => {
-            error!(
-                frames = frames.len(),
-                "a transaction's records cannot be framed as one group; written ungrouped"
+            // Through the relay: the queue lock is held here.
+            crate::oplog::emit(
+                crate::oplog::Level::Error,
+                crate::oplog::Topic::Persistence,
+                format!(
+                    "a transaction's records cannot be framed as one group; written ungrouped \
+                     ({} frames)",
+                    frames.len()
+                ),
             );
             None
         }
@@ -1068,11 +1083,16 @@ impl AofShared {
             #[cfg(not(test))]
             let (written, result) = write_counted(file, &batch.bytes, self.stats);
             if let Err(e) = result {
+                self.write_failed.store(true, Relaxed);
                 if written > 0 {
                     self.cut_back(file, &batch.bytes, written);
                 }
                 return Err(e);
             }
+            if self.write_failed.load(Relaxed) {
+                self.write_failed.store(false, Relaxed);
+            }
+            self.reports.succeeded("aof_write");
             self.stats.record_batch(
                 batch.frames,
                 u64::try_from(batch.bytes.len()).unwrap_or(u64::MAX),
@@ -1083,9 +1103,19 @@ impl AofShared {
         // `always`: the appends of this batch are acknowledged only once
         // durable, so the fsync belongs here — one per batch.
         if self.policy == AofSync::Always && !batch.bytes.is_empty() {
-            self.sync()?;
+            self.sync()
+                .inspect_err(|_| self.write_failed.store(true, Relaxed))?;
         }
         Ok(())
+    }
+
+    /// A line of this writer's own, rate limited per [`LOG_WINDOW`] and
+    /// relayed.
+    ///
+    /// [`LOG_WINDOW`]: crate::oplog::LOG_WINDOW
+    fn report_failure(&self, level: crate::oplog::Level, line: String) {
+        self.reports
+            .failure("aof_write", level, &line.as_str(), || line.clone());
     }
 
     /// [`sync_counted`] on the AOF, after applying an injected failure.
@@ -1191,7 +1221,12 @@ impl AofShared {
                     ),
                 )
             })?;
-            warn!("AOF: removed the torn frame an earlier failed write left past offset {at}");
+            self.report_failure(
+                crate::oplog::Level::Warn,
+                format!(
+                    "AOF: removed the torn frame an earlier failed write left past offset {at}"
+                ),
+            );
         }
         self.torn_at.store(NOT_TORN, Relaxed);
         Ok(())
@@ -1215,33 +1250,49 @@ impl AofShared {
         let torn = u64::try_from(written.saturating_sub(whole)).unwrap_or(u64::MAX);
         if torn == 0 {
             // Every byte that landed belongs to a whole frame.
-            warn!("AOF write failed after {written} byte(s), on a frame boundary");
+            self.report_failure(
+                crate::oplog::Level::Warn,
+                format!("AOF write failed after {written} byte(s), on a frame boundary"),
+            );
             return;
         }
         let at = match file.metadata() {
             Ok(meta) => meta.len().checked_sub(torn),
             Err(e) => {
-                error!("AOF write failed part-way and the file cannot be measured ({e})");
+                self.report_failure(
+                    crate::oplog::Level::Error,
+                    format!("AOF write failed part-way and the file cannot be measured ({e})"),
+                );
                 None
             }
         };
         let Some(at) = at.filter(|&at| at < TORN_AT_UNKNOWN) else {
             self.torn_at.store(TORN_AT_UNKNOWN, Relaxed);
-            error!(
-                "AOF write failed after {written} byte(s) and the torn frame cannot be located; \
-                 no further appends until a snapshot truncates the file"
+            self.report_failure(
+                crate::oplog::Level::Error,
+                format!(
+                    "AOF write failed after {written} byte(s) and the torn frame cannot be \
+                     located; no further appends until a snapshot truncates the file"
+                ),
             );
             return;
         };
         match self.truncate_to(file, at) {
-            Ok(()) => warn!(
-                "AOF write failed after {written} byte(s); cut the torn frame back to offset {at}"
+            Ok(()) => self.report_failure(
+                crate::oplog::Level::Warn,
+                format!(
+                    "AOF write failed after {written} byte(s); cut the torn frame back to offset \
+                     {at}"
+                ),
             ),
             Err(e) => {
                 self.torn_at.store(at, Relaxed);
-                error!(
-                    "AOF write failed after {written} byte(s) and cutting the torn frame back to \
-                     offset {at} failed too ({e}); no further appends until it succeeds"
+                self.report_failure(
+                    crate::oplog::Level::Error,
+                    format!(
+                        "AOF write failed after {written} byte(s) and cutting the torn frame back \
+                         to offset {at} failed too ({e}); no further appends until it succeeds"
+                    ),
                 );
             }
         }
@@ -1522,6 +1573,10 @@ fn exit_after_aof_failure(operation: &'static str, error: &std::io::Error) -> ! 
         "recached-server: fatal: AOF {operation} failed under appendfsync always ({error}); \
          exiting with status {AOF_FAIL_STOP_EXIT_CODE} before acknowledging the write"
     );
+    // The lines relayed before this one (the torn write it cut back, say)
+    // are the context of the stop: give the relay a moment to write them.
+    // Bounded well inside the watchdog, and never rate limited itself.
+    let _ = crate::oplog::flush(std::time::Duration::from_secs(1));
     error!(
         operation,
         error = %error,
@@ -1910,6 +1965,8 @@ impl AofWriter {
                 stats: &AOF_STATS,
                 torn_at: std::sync::atomic::AtomicU64::new(NOT_TORN),
                 stopped: std::sync::atomic::AtomicBool::new(false),
+                write_failed: std::sync::atomic::AtomicBool::new(false),
+                reports: crate::oplog::LogLimiter::new(crate::oplog::Topic::Persistence),
                 #[cfg(not(test))]
                 on_fail_stop: FailStop::Exit,
                 #[cfg(test)]
@@ -2383,6 +2440,11 @@ impl AofWriter {
                 park_until_exit();
             }
             let result = shared.sync();
+            if result.is_err() {
+                shared
+                    .write_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             // `always`: every acknowledged frame was synced by its own
             // batch, but after a failed fdatasync the kernel may have
             // dropped dirty pages and a later one can report success
@@ -2446,8 +2508,39 @@ impl AofWriter {
             queue.grouped = false;
             return Err(error);
         }
-        info!("AOF truncated after snapshot save");
+        // Not logged here: the caller holds the all-write barrier, and its
+        // checkpoint reports the truncation after releasing it (6O-I9 C-8a).
         Ok(())
+    }
+
+    /// Whether the last write or fsync succeeded (`aof_last_write_status`).
+    pub(crate) fn last_write_ok(&self) -> bool {
+        !self
+            .shared
+            .write_failed
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Summarize the writer's failure lines whose window has ended.
+    pub(crate) fn tick_reports(&self) {
+        self.shared.reports.tick();
+    }
+
+    /// [`tick_reports`](Self::tick_reports) at a given instant, for tests.
+    #[cfg(test)]
+    pub(crate) fn tick_reports_at(&self, now: std::time::Instant) {
+        self.shared.reports.tick_at(now);
+    }
+
+    /// The writer's own rate-limited lines, for tests.
+    #[cfg(test)]
+    pub(crate) fn reported_lines(&self) -> Vec<(crate::oplog::Level, String)> {
+        self.shared
+            .reports
+            .emitted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
