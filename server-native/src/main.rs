@@ -47,6 +47,7 @@ mod oplog;
 mod persistence;
 mod propagation;
 mod pubsub;
+mod replay_diag;
 mod replication;
 mod reply_coalesce;
 mod server_state;
@@ -469,6 +470,12 @@ async fn run(
             vec![]
         }
     };
+
+    // Before the snapshot or the AOF is read (6O-I9 PR-B1): a node the
+    // kernel kills while it loads them has then logged why.
+    if let Some(aof) = std::env::var_os("RECACHED_AOF_PATH") {
+        replay_diag::log_preflight(std::path::Path::new(&aof), &save_path);
+    }
 
     let loaded_snapshot = load_snapshot_checkpoint(&store, &save_path)
         .await

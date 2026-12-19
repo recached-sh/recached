@@ -6858,6 +6858,7 @@ mod repl_6l_cpu;
 mod repl_ack_read;
 mod repl_cpu_bench;
 mod repl_sender_batching;
+mod replay_diag_6oi9;
 mod replica_6l;
 mod replica_apply_bench_6oi9;
 mod replica_atomicity_6oi;
