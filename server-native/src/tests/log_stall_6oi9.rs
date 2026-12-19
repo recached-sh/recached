@@ -102,6 +102,16 @@ impl LogPipe {
         }
     }
 
+    /// Wait up to 10 s for `needle` in the log: lines relayed while stdout
+    /// was blocked are written once it flows again, by another thread, and
+    /// a server killed before that loses them.
+    fn wait_for(&self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !self.text().contains(needle) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn text(&self) -> String {
         let log = self.log.lock().unwrap();
         String::from_utf8_lossy(&log)
@@ -340,6 +350,12 @@ fn standalone_case(workers: usize, path: Checkpoint) {
     let blocked = pipe.still_blocked();
     let lastsave_after = admin.cmd(&["LASTSAVE"], Duration::from_secs(1));
     pipe.unblock();
+    pipe.wait_for(match path {
+        Checkpoint::FailingSave => {
+            "persistence failure; client writes are disabled (operation snapshot"
+        }
+        _ => "Snapshot saved",
+    });
     drop(server);
     let log = pipe.text();
     let _ = std::fs::remove_dir_all(&dir);
@@ -490,6 +506,7 @@ fn replica_case(workers: usize) {
     }
     let blocked = pipe.still_blocked();
     pipe.unblock();
+    pipe.wait_for("Snapshot saved from a full synchronization");
     drop(replica);
     drop(primary);
     let log = pipe.text();
