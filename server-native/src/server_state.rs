@@ -56,6 +56,71 @@ pub(crate) struct ServerState {
     pub(crate) persistence_failures: AtomicU64,
 }
 
+/// Whether an autosave is due at `now` (Unix seconds): some change since
+/// the last checkpoint, and a `RECACHED_SAVE` condition met.
+///
+/// Time counts from the later of the last checkpoint and, on a replica,
+/// the last full synchronization it installed (6O-I9 A1-b): a full sync
+/// replaced the keyspace, and a replica without an AOF wrote no files for
+/// it, so its old `last_save` says nothing about how much a save would now
+/// cover.
+pub(crate) fn autosave_due(
+    now: i64,
+    last_save: i64,
+    last_full_sync: i64,
+    dirty: u64,
+    conditions: &[SaveCondition],
+) -> bool {
+    let since = last_save.max(last_full_sync);
+    let elapsed = u64::try_from(now.saturating_sub(since)).unwrap_or(0);
+    dirty > 0
+        && conditions
+            .iter()
+            .any(|c| elapsed >= c.secs && dirty >= c.changes)
+}
+
+/// Whether an autosave is due on this node now: [`autosave_due`], and not
+/// a replica whose memory holds part of a failed replicated transaction
+/// (its next full synchronization replaces it).
+pub(crate) fn autosave_due_now(
+    state: &ServerState,
+    store: &KeyValueStore,
+    conditions: &[SaveCondition],
+) -> bool {
+    if state.is_replica() && state.replicas.diverged.load(Ordering::Acquire) {
+        return false;
+    }
+    autosave_due(
+        now_unix_secs(),
+        state.snap.last_save.load(Ordering::Relaxed),
+        state.replicas.last_full_sync.load(Ordering::Acquire),
+        store.dirty_count(),
+        conditions,
+    )
+}
+
+/// The autosave task: every second, a checkpoint when
+/// [`autosave_due_now`]. Runs on every node; on a replica its changes are
+/// the replicated records it applied (6O-I9 A1). The condition is checked
+/// again once `save_lock` is held: a full sync installed meanwhile may
+/// have checkpointed already (6O-I9 review A, F3).
+pub(crate) async fn run_autosave(
+    store: Arc<KeyValueStore>,
+    state: Arc<ServerState>,
+    conditions: Vec<SaveCondition>,
+) {
+    let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(1));
+    ticker.tick().await; // skip immediate first tick
+    loop {
+        ticker.tick().await;
+        if autosave_due_now(&state, &store, &conditions) {
+            let _ = state
+                .save_if(&store, || autosave_due_now(&state, &store, &conditions))
+                .await;
+        }
+    }
+}
+
 /// Set key → member → connections holding that membership.
 pub(crate) type EphemeralMembers = HashMap<String, HashMap<String, HashSet<u64>>>;
 
@@ -1029,6 +1094,24 @@ impl ServerState {
         let _save = self.save_lock.lock().await;
         let _writes = self.replicas.lock_all_writes().await;
         self.checkpoint_locked(store).await
+    }
+
+    /// [`save`](Self::save) if `due` still holds once `save_lock` and the
+    /// all-write barrier are held; `None` when it no longer does. Checked
+    /// under the barrier: a replicated group that fails while it is being
+    /// taken marks the replica diverged before it releases its stripes
+    /// (6O-I9 review A, round 2).
+    pub(crate) async fn save_if(
+        &self,
+        store: &KeyValueStore,
+        due: impl FnOnce() -> bool,
+    ) -> Option<std::io::Result<()>> {
+        let _save = self.save_lock.lock().await;
+        let _writes = self.replicas.lock_all_writes().await;
+        if !due() {
+            return None;
+        }
+        Some(self.checkpoint_locked(store).await)
     }
 
     /// Whether this node writes its AOF in the expiry-log format (6O-H):
