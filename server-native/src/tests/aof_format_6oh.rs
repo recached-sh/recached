@@ -91,6 +91,7 @@ fn server_state_for(shared: &Shared, dir: &Dir, checkpoint: u64) -> ServerState 
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     }
 }
 

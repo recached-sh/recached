@@ -1,6 +1,7 @@
 //! Replication: the listener that serves replicas, the client that follows a
 //! primary, and the authentication throttle guarding the handshake.
 
+use crate::oplog::{Deferred, Level, Topic};
 use crate::*;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
@@ -160,6 +161,9 @@ pub(crate) struct ReplHub {
     /// Whether this node, a replica, follows a primary that negotiated
     /// `expirylog` (6O-H): set by its synchronizations.
     pub(crate) upstream_expirylog: AtomicBool,
+    /// On a replica: the state of its link to the primary, for `INFO`
+    /// (6O-I9 C-6).
+    pub(crate) link: ReplicaLink,
     /// Test-only: advertise no `expirylog`, as a primary before 6O-H.
     #[cfg(test)]
     pub(crate) test_old_primary: AtomicBool,
@@ -700,6 +704,7 @@ impl ReplHub {
             dedup: AtomicBool::new(true),
             upstream_dedup: AtomicBool::new(false),
             upstream_expirylog: AtomicBool::new(false),
+            link: ReplicaLink::default(),
             #[cfg(test)]
             test_old_primary: AtomicBool::new(false),
             #[cfg(test)]
@@ -1083,6 +1088,8 @@ impl ReplHub {
         OrderGuards {
             _stripes: guards,
             _closed: closed,
+            #[cfg(test)]
+            _mark: None,
         }
     }
 
@@ -1125,6 +1132,8 @@ impl ReplHub {
         OrderGuards {
             _stripes: guards,
             _closed: Some(closed),
+            #[cfg(test)]
+            _mark: Some(crate::oplog::BarrierMark::new()),
         }
     }
 
@@ -1333,6 +1342,10 @@ pub(crate) const DEFAULT_REPL_CHANNEL_CAPACITY: usize =
 pub(crate) struct OrderGuards<'a> {
     _stripes: SmallVec<[tokio::sync::MutexGuard<'a, ()>; 2]>,
     _closed: Option<GateClosed<'a>>,
+    /// Test builds: marks the all-write barrier as held on this thread, so
+    /// a log call under it fails the C-8a tests (6O-I9).
+    #[cfg(test)]
+    _mark: Option<crate::oplog::BarrierMark>,
 }
 
 pub(crate) const DEFAULT_REPL_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
@@ -2226,6 +2239,7 @@ pub(crate) async fn run_repl_client(
 ) {
     let mut backoff_secs = 2u64;
     let mut resume = ReplResume::default();
+    state.replicas.link.following(&primary_addr);
     if failover_timeout_secs.is_some() {
         warn!(
             "RECACHED_FAILOVER_TIMEOUT is ignored: automatic promotion without quorum or fencing can create split brain; fence the old primary, then use REPLICAOF NO ONE"
@@ -2238,10 +2252,17 @@ pub(crate) async fn run_repl_client(
             return;
         }
 
-        info!("Replica: connecting to primary at {}", primary_addr);
+        // The link's lines go through the relay (6O-I9 C-8a): on a node
+        // with one worker thread, a blocked log reader would otherwise stop
+        // the node at every reconnect.
+        link_line(
+            Level::Info,
+            format!("Replica: connecting to primary at {primary_addr}"),
+        );
         match TcpStream::connect(&primary_addr).await {
             Err(e) => {
-                warn!("Replica: connect failed: {}", e);
+                state.replicas.link.down(&e);
+                link_line(Level::Warn, format!("Replica: connect failed: {e}"));
             }
             Ok(socket) => {
                 backoff_secs = 2;
@@ -2269,12 +2290,13 @@ pub(crate) async fn run_repl_client(
                     Some((connector, servername)) => {
                         match ServerName::try_from(servername.clone()) {
                             Err(_) => {
-                                error!(
-                                    "Replica: '{}' is not a valid TLS server name — set \
-                                     RECACHED_REPL_TLS_SERVERNAME to the name on the primary's \
-                                     certificate",
-                                    servername
+                                let error = format!(
+                                    "Replica: '{servername}' is not a valid TLS server name — \
+                                     set RECACHED_REPL_TLS_SERVERNAME to the name on the \
+                                     primary's certificate"
                                 );
+                                state.replicas.link.down(&error);
+                                link_line(Level::Error, error);
                                 return;
                             }
                             Ok(name) => {
@@ -2312,7 +2334,8 @@ pub(crate) async fn run_repl_client(
                 };
 
                 if let Err(e) = result {
-                    warn!("Replica: sync ended: {}", e);
+                    state.replicas.link.down(&e);
+                    link_line(Level::Warn, format!("Replica: sync ended: {e}"));
                     if e.kind() == ErrorKind::InvalidData {
                         // A gap or invalid replicated command means the local
                         // state cannot safely resume from its current offset.
@@ -2339,6 +2362,114 @@ pub(crate) struct ReplResume {
     /// so a resume point taken one frame at a time is never offered to a
     /// stream that groups them (design §7.2, review A L5).
     txn: bool,
+}
+
+/// A replica link line, through the relay (6O-I9 C-8a).
+fn link_line(level: Level, line: String) {
+    crate::oplog::emit(level, Topic::Replication, line);
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A replica's link to its primary, as `INFO replication` reports it
+/// (6O-I9 C-6): Redis's `master_*` fields where Redis has them.
+#[derive(Default)]
+pub(crate) struct ReplicaLink {
+    /// The configured primary, `host:port`; `None` on a node that never
+    /// followed one.
+    primary: std::sync::Mutex<Option<String>>,
+    up: AtomicBool,
+    /// A full synchronization's transfer or install is running.
+    syncing: AtomicBool,
+    /// Unix milliseconds of the last bytes read from the primary; 0 if never.
+    last_io_ms: AtomicU64,
+    /// Unix milliseconds when the link last went down; 0 if it never was up.
+    down_since_ms: AtomicU64,
+    /// Why the link last ended, one bounded line.
+    last_error: std::sync::Mutex<String>,
+}
+
+/// [`ReplicaLink`] as read once for `INFO`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ReplicaLinkInfo {
+    pub(crate) primary: String,
+    pub(crate) up: bool,
+    pub(crate) syncing: bool,
+    pub(crate) last_io_seconds_ago: Option<u64>,
+    pub(crate) down_since_seconds: Option<u64>,
+    pub(crate) last_error: String,
+}
+
+impl ReplicaLink {
+    pub(crate) fn following(&self, primary: &str) {
+        *self
+            .primary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(primary.to_string());
+        gauge!("recached_replica_link_up").set(0.0);
+    }
+
+    /// Bytes arrived from the primary.
+    pub(crate) fn io(&self) {
+        self.last_io_ms.store(unix_ms(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn syncing(&self, on: bool) {
+        self.syncing.store(on, Ordering::Relaxed);
+    }
+
+    /// The link streams: synchronized, following the primary's writes.
+    pub(crate) fn streaming(&self) {
+        self.syncing.store(false, Ordering::Relaxed);
+        self.down_since_ms.store(0, Ordering::Relaxed);
+        self.up.store(true, Ordering::Release);
+        gauge!("recached_replica_link_up").set(1.0);
+    }
+
+    /// The link ended, or could not be made.
+    pub(crate) fn down(&self, error: &dyn std::fmt::Display) {
+        self.syncing.store(false, Ordering::Relaxed);
+        if self.up.swap(false, Ordering::AcqRel) {
+            self.down_since_ms.store(unix_ms(), Ordering::Relaxed);
+        }
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = crate::oplog::one_line(error);
+        gauge!("recached_replica_link_up").set(0.0);
+    }
+
+    /// `None` on a node that never followed a primary.
+    pub(crate) fn info(&self) -> Option<ReplicaLinkInfo> {
+        let primary = self
+            .primary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        let now = unix_ms();
+        let ago = |ms: u64| (ms > 0).then(|| now.saturating_sub(ms) / 1000);
+        let up = self.up.load(Ordering::Acquire);
+        Some(ReplicaLinkInfo {
+            primary,
+            up,
+            syncing: self.syncing.load(Ordering::Relaxed),
+            last_io_seconds_ago: ago(self.last_io_ms.load(Ordering::Relaxed)),
+            down_since_seconds: if up {
+                None
+            } else {
+                ago(self.down_since_ms.load(Ordering::Relaxed))
+            },
+            last_error: self
+                .last_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        })
+    }
 }
 
 pub(crate) async fn sync_from_primary<S>(
@@ -2436,6 +2567,7 @@ where
 
     let mut mode = [0u8; 1];
     socket.read_exact(&mut mode).await?;
+    state.replicas.link.io();
     // The primary's stream, read past the boundary while a full sync was
     // installed: applied first, in order.
     let mut read_ahead = Vec::new();
@@ -2453,10 +2585,12 @@ where
         ));
     }
     if !with_dedup {
-        warn!(
+        link_line(
+            Level::Warn,
             "Replica: the primary does not replicate DEDUP state (it predates 0.6, or has \
-             RECACHED_REPL_DEDUP=off). If this replica is promoted, a client's retried write may run \
-             a second time."
+             RECACHED_REPL_DEDUP=off). If this replica is promoted, a client's retried write may \
+             run a second time."
+                .to_string(),
         );
     }
     state
@@ -2468,8 +2602,10 @@ where
     let boundary = u64::from_le_bytes(boundary);
 
     if mode[0] == b'F' || (mode[0] == SYNC_MODE_FULL_DEDUP && with_dedup) {
+        state.replicas.link.syncing(true);
         // Receive and atomically install a full snapshot.
         let snap_bytes = read_sized_payload(socket, "snapshot").await?;
+        state.replicas.link.io();
         let entries = rmp_serde::from_slice::<Vec<SnapshotEntry>>(&snap_bytes)
             .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
         // Read the DEDUP table before installing anything, so a link that
@@ -2485,12 +2621,17 @@ where
             None
         };
         let count = entries.len();
+        // What the install has to say, said once it has released
+        // `save_lock` and the barrier (6O-I9 C-8a).
+        let mut report = Deferred::default();
         // Installed while the primary's stream is read ahead, so the frames
         // it sends meanwhile wait here, not in its queue to this replica.
         let install = async {
             // `save_lock` before the barrier, the order `save` takes them:
             // the checkpoint below runs under both (6O-H).
             let _save = state.save_lock.lock().await;
+            #[cfg(test)]
+            let _mark = crate::oplog::BarrierMark::new();
             // Behind the all-write barrier, as a QSUB snapshot is: a live
             // query registered on this replica must not snapshot a keyspace
             // that is half replaced (the prefix plan would read the fresh,
@@ -2531,17 +2672,25 @@ where
             // the chain (6O-G).
             let sub_replicas = state.replicas.reset_stream();
             if sub_replicas > 0 {
-                info!(
-                    "Replica: full resynchronisation closed {sub_replicas} sub-replica link(s) \
-                     so they resynchronise in full"
+                report.push(
+                    Level::Info,
+                    Topic::Replication,
+                    format!(
+                        "Replica: full resynchronisation closed {sub_replicas} sub-replica \
+                         link(s) so they resynchronise in full"
+                    ),
                 );
             }
             let invalidated = tx.invalidate_all();
             notify_keyspace_replaced(watches, store).await;
             if invalidated > 0 {
-                info!(
-                    "Replica: full resynchronisation closed {invalidated} WebSocket connection(s) \
-                     so they resynchronise"
+                report.push(
+                    Level::Info,
+                    Topic::Replication,
+                    format!(
+                        "Replica: full resynchronisation closed {invalidated} WebSocket \
+                         connection(s) so they resynchronise"
+                    ),
                 );
             }
             counter!("recached_replica_full_resync_total").increment(1);
@@ -2562,7 +2711,9 @@ where
             // new AOF begins in the expiry-log format iff the primary logs
             // its expirations.
             if state.aof.is_some()
-                && let Err(error) = state.checkpoint_locked_with(store, Some(&snap_bytes)).await
+                && let Err(error) = state
+                    .checkpoint_locked_with(store, Some(&snap_bytes), &mut report)
+                    .await
             {
                 // Memory and files now describe different keyspaces: refuse
                 // writes until a SAVE succeeds (also after a promotion), and
@@ -2584,13 +2735,20 @@ where
             resume.txn = with_txn;
             Ok::<_, std::io::Error>(clients)
         };
-        let clients = reading_ahead(socket, &mut read_ahead, install).await??;
-        match clients {
-            Some(clients) => {
-                info!("Replica: full snapshot loaded ({count} entries, {clients} DEDUP client(s))");
-            }
-            None => info!("Replica: full snapshot loaded ({} entries)", count),
-        }
+        let installed = reading_ahead(socket, &mut read_ahead, install).await;
+        report.emit();
+        let clients = installed??;
+        link_line(
+            Level::Info,
+            match clients {
+                Some(clients) => {
+                    format!(
+                        "Replica: full snapshot loaded ({count} entries, {clients} DEDUP client(s))"
+                    )
+                }
+                None => format!("Replica: full snapshot loaded ({count} entries)"),
+            },
+        );
     } else if mode[0] == b'P' {
         let mut count = [0u8; 4];
         socket.read_exact(&mut count).await?;
@@ -2634,7 +2792,10 @@ where
                 ),
             ));
         }
-        info!("Replica: partial synchronization reached offset {boundary}");
+        link_line(
+            Level::Info,
+            format!("Replica: partial synchronization reached offset {boundary}"),
+        );
     } else {
         return Err(std::io::Error::new(
             ErrorKind::InvalidData,
@@ -2648,6 +2809,7 @@ where
     resume.txn = with_txn;
     socket.write_all(&boundary.to_le_bytes()).await?;
     socket.flush().await?;
+    state.replicas.link.streaming();
 
     // 2. Stream write commands from primary, acknowledging applied offsets.
     //
@@ -2664,6 +2826,7 @@ where
     // `select!`; the applier yields every few frames so the reader runs.
     let (mut rd, mut wr) = tokio::io::split(socket);
     let (chunks, received) = mpsc::channel(REPL_RECV_QUEUE_CHUNKS);
+    let link = &state.replicas.link;
     let reader = async move {
         let mut buf = vec![0u8; REPL_RECV_BUFFER_BYTES];
         loop {
@@ -2672,7 +2835,10 @@ where
                     ErrorKind::UnexpectedEof,
                     "the primary closed the replication link",
                 )),
-                Ok(n) => Ok(buf[..n].to_vec()),
+                Ok(n) => {
+                    link.io();
+                    Ok(buf[..n].to_vec())
+                }
                 Err(error) => Err(error),
             };
             let last = chunk.is_err();
@@ -3141,9 +3307,13 @@ async fn apply_repl_group(
         let sub_replicas = state.replicas.reset_stream();
         let clients = tx.invalidate_all();
         notify_keyspace_replaced(watches, store).await;
-        error!(
-            sub_replicas,
-            clients, "Replica: {failure}; resynchronizing in full"
+        // Relayed: the group's stripes are still held (6O-I9 C-8a).
+        link_line(
+            Level::Error,
+            format!(
+                "Replica: {failure}; resynchronizing in full ({sub_replicas} sub-replica link(s) \
+                 and {clients} WebSocket connection(s) closed)"
+            ),
         );
         return Err(protocol_error(failure));
     }

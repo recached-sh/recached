@@ -54,6 +54,54 @@ pub(crate) struct ServerState {
     /// an operator completes a successful SAVE or restarts with healthy files.
     pub(crate) persistence_healthy: AtomicBool,
     pub(crate) persistence_failures: AtomicU64,
+    /// Rate-limited failure lines and the persistence status `INFO`
+    /// reports (6O-I9 C-4, C-6).
+    pub(crate) reports: PersistenceReports,
+}
+
+/// What a node reports about its own persistence (6O-I9, D10c).
+pub(crate) struct PersistenceReports {
+    /// Failure lines of `record_persistence_failure`, per operation.
+    pub(crate) limiter: crate::oplog::LogLimiter,
+    /// When persistence was last latched unhealthy, and the failure count
+    /// before it: the recovery line reports the failures since.
+    unhealthy_since: std::sync::Mutex<Option<(std::time::Instant, u64)>>,
+    /// Whether the last checkpoint succeeded (`rdb_last_bgsave_status`).
+    last_checkpoint_ok: AtomicBool,
+}
+
+impl Default for PersistenceReports {
+    fn default() -> Self {
+        PersistenceReports {
+            limiter: crate::oplog::LogLimiter::new(crate::oplog::Topic::Persistence),
+            unhealthy_since: std::sync::Mutex::new(None),
+            last_checkpoint_ok: AtomicBool::new(true),
+        }
+    }
+}
+
+impl PersistenceReports {
+    pub(crate) fn last_checkpoint_ok(&self) -> bool {
+        self.last_checkpoint_ok.load(Ordering::Acquire)
+    }
+}
+
+/// The persistence fields of `INFO` (6O-I9 C-6).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PersistenceStatus {
+    pub(crate) healthy: bool,
+    pub(crate) aof_last_write_ok: bool,
+    pub(crate) last_checkpoint_ok: bool,
+}
+
+impl Default for PersistenceStatus {
+    fn default() -> Self {
+        PersistenceStatus {
+            healthy: true,
+            aof_last_write_ok: true,
+            last_checkpoint_ok: true,
+        }
+    }
 }
 
 /// Set key → member → connections holding that membership.
@@ -461,6 +509,7 @@ impl ServerState {
             save_lock: tokio::sync::Mutex::new(()),
             persistence_healthy: AtomicBool::new(true),
             persistence_failures: AtomicU64::new(0),
+            reports: PersistenceReports::default(),
         })
     }
 
@@ -479,10 +528,19 @@ impl ServerState {
     /// and what they evicted reached nobody: not this node's AOF, replicas,
     /// WebSocket clients or watchers.
     pub(crate) async fn promote_to_primary(&self, store: &KeyValueStore) {
-        let _all_writes = self.replicas.lock_all_writes().await;
-        store.set_follower(false);
-        self.is_replica.store(false, Ordering::Relaxed);
-        info!("REPLICAOF NO ONE: promoted to primary — writes now accepted");
+        {
+            let _all_writes = self.replicas.lock_all_writes().await;
+            store.set_follower(false);
+            self.is_replica.store(false, Ordering::Relaxed);
+        }
+        // Reported once the barrier is released, through the relay (6O-I9
+        // C-8a): a blocked log reader must not hold every write.
+        use crate::oplog::{Level, Topic, emit};
+        emit(
+            Level::Info,
+            Topic::Replication,
+            "REPLICAOF NO ONE: promoted to primary — writes now accepted".to_string(),
+        );
         // A follower does not enforce its caps, so it may be far above them.
         // The first write that needs room evicts down to them in one go (6L
         // review, R3): say so here rather than leave an unexplained pause.
@@ -491,12 +549,14 @@ impl ServerState {
         let over_keys = store.max_keys().filter(|&cap| keys > cap);
         let over_memory = store.max_memory_bytes().filter(|&cap| memory > cap);
         if over_keys.is_some() || over_memory.is_some() {
-            warn!(
-                keys,
-                max_keys = ?over_keys,
-                memory_bytes = memory,
-                max_memory_bytes = ?over_memory,
-                "promoted above this node's caps: the next write that needs room evicts the excess at once"
+            emit(
+                Level::Warn,
+                Topic::Replication,
+                format!(
+                    "promoted above this node's caps: the next write that needs room evicts the \
+                     excess at once (keys {keys}, max_keys {over_keys:?}, memory_bytes {memory}, \
+                     max_memory_bytes {over_memory:?})"
+                ),
             );
         }
     }
@@ -623,16 +683,26 @@ impl ServerState {
         self.persistence_healthy.load(Ordering::Acquire)
     }
 
+    /// Latch persistence unhealthy after a failed AOF append or fsync, and
+    /// log it, rate limited per operation (6O-I9 C-4): the first failure of
+    /// a 10 s window in full, a summary of the rest when it ends. The
+    /// metrics count every failure. The line goes through the relay, so it
+    /// never blocks the caller, which may hold write-order stripes.
     pub(crate) fn record_persistence_failure(
         &self,
         operation: &'static str,
         error: &std::io::Error,
     ) {
-        self.persistence_healthy.store(false, Ordering::Release);
-        self.persistence_failures.fetch_add(1, Ordering::Relaxed);
-        gauge!("recached_persistence_healthy").set(0.0);
-        counter!("recached_persistence_errors_total", "operation" => operation).increment(1);
-        error!(operation, error = %error, "persistence failure; client writes are disabled");
+        self.latch_unhealthy(operation);
+        self.reports
+            .limiter
+            .failure(operation, crate::oplog::Level::Error, error, || {
+                format!(
+                    "persistence failure; client writes are disabled (operation {operation}: \
+                     {})",
+                    crate::oplog::one_line(error)
+                )
+            });
     }
 
     /// Latch persistence unhealthy for an internal failure that left the
@@ -640,10 +710,32 @@ impl ServerState {
     /// write that panicked inside a transaction). Writes then fail closed
     /// with `MISCONF` until a `SAVE` snapshots the actual state.
     pub(crate) fn record_internal_failure(&self, operation: &'static str) {
-        self.persistence_healthy.store(false, Ordering::Release);
-        self.persistence_failures.fetch_add(1, Ordering::Relaxed);
+        self.latch_unhealthy(operation);
+    }
+
+    /// The latch and the metrics, without a log line: a checkpoint reports
+    /// its own failure once the barrier is released (6O-I9 C-8a).
+    fn latch_unhealthy(&self, operation: &'static str) {
+        let before = self.persistence_failures.fetch_add(1, Ordering::Relaxed);
+        if self.persistence_healthy.swap(false, Ordering::AcqRel) {
+            *self
+                .reports
+                .unhealthy_since
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some((std::time::Instant::now(), before));
+        }
         gauge!("recached_persistence_healthy").set(0.0);
         counter!("recached_persistence_errors_total", "operation" => operation).increment(1);
+    }
+
+    /// The persistence fields of `INFO`.
+    pub(crate) fn persistence_status(&self) -> PersistenceStatus {
+        PersistenceStatus {
+            healthy: self.persistence_is_healthy(),
+            aof_last_write_ok: self.aof.as_ref().is_none_or(|aof| aof.last_write_ok()),
+            last_checkpoint_ok: self.reports.last_checkpoint_ok(),
+        }
     }
 
     /// Called after every successful in-memory write. A runtime AOF error
@@ -1025,10 +1117,20 @@ impl ServerState {
     /// Establish one exact snapshot/AOF checkpoint. Client writes remain
     /// blocked until the durable snapshot is installed and the old AOF is
     /// truncated, so no post-snapshot write can be discarded.
+    ///
+    /// Its outcome is logged after both locks are released, through the
+    /// relay (6O-I9 C-8a): a blocked log reader must not hold every write.
     pub(crate) async fn save(&self, store: &KeyValueStore) -> std::io::Result<()> {
-        let _save = self.save_lock.lock().await;
-        let _writes = self.replicas.lock_all_writes().await;
-        self.checkpoint_locked(store).await
+        let mut report = crate::oplog::Deferred::default();
+        let result = {
+            let _save = self.save_lock.lock().await;
+            #[cfg(test)]
+            let _mark = crate::oplog::BarrierMark::new();
+            let _writes = self.replicas.lock_all_writes().await;
+            self.checkpoint_locked(store, &mut report).await
+        };
+        report.emit();
+        result
     }
 
     /// Whether this node writes its AOF in the expiry-log format (6O-H):
@@ -1040,19 +1142,28 @@ impl ServerState {
 
     /// [`save`](Self::save) for a caller that already holds `save_lock`
     /// and the all-write barrier (a replica's full synchronization, 6O-H).
-    pub(crate) async fn checkpoint_locked(&self, store: &KeyValueStore) -> std::io::Result<()> {
-        self.checkpoint_locked_with(store, None).await
+    pub(crate) async fn checkpoint_locked(
+        &self,
+        store: &KeyValueStore,
+        report: &mut crate::oplog::Deferred,
+    ) -> std::io::Result<()> {
+        self.checkpoint_locked_with(store, None, report).await
     }
 
     /// [`checkpoint_locked`](Self::checkpoint_locked) writing `payload`, a
     /// serialized `Vec<SnapshotEntry>`, as the snapshot instead of
     /// serializing the store: a replica's full synchronization writes what
     /// its primary sent, as received (6O-H review C, R2-2/R2-4).
+    ///
+    /// Logs nothing: its outcome goes into `report`, which the caller emits
+    /// once it has released the barrier and `save_lock` (6O-I9 C-8a).
     pub(crate) async fn checkpoint_locked_with(
         &self,
         store: &KeyValueStore,
         payload: Option<&[u8]>,
+        report: &mut crate::oplog::Deferred,
     ) -> std::io::Result<()> {
+        use crate::oplog::{Level, Topic};
         let started = std::time::Instant::now();
         let checkpoint_id = self
             .snap
@@ -1091,13 +1202,20 @@ impl ServerState {
             // in the same window left marks *behind* a snapshot that held
             // their writes, and a retried `INCR` ran twice.
             self.persist_dedup().await?;
-            match payload {
-                Some(payload) => save_snapshot_payload(payload, &self.snap, checkpoint_id).await?,
+            let (entries, bytes) = match payload {
+                Some(payload) => (
+                    None,
+                    save_snapshot_payload(payload, &self.snap, checkpoint_id).await?,
+                ),
                 None => {
                     let entries = self.durable_snapshot(store);
-                    save_snapshot_entries(entries, &self.snap, checkpoint_id).await?;
+                    let count = entries.len();
+                    (
+                        Some(count),
+                        save_snapshot_entries(entries, &self.snap, checkpoint_id).await?,
+                    )
                 }
-            }
+            };
             if let Some(aof) = &self.aof {
                 // The new file begins in the expiry-log format, before the
                 // seed, when this node logs its expirations: `FORMAT` is
@@ -1108,12 +1226,13 @@ impl ServerState {
                 }
                 aof.flush().await?;
             }
-            Ok(())
+            Ok((entries, bytes))
         }
         .await;
-        histogram!("recached_snapshot_duration_seconds").record(started.elapsed().as_secs_f64());
+        let elapsed = started.elapsed();
+        histogram!("recached_snapshot_duration_seconds").record(elapsed.as_secs_f64());
         match result {
-            Ok(()) => {
+            Ok((entries, bytes)) => {
                 store.reset_dirty();
                 self.snap
                     .checkpoint_id
@@ -1121,16 +1240,79 @@ impl ServerState {
                 self.snap
                     .last_save
                     .store(now_unix_secs(), Ordering::Release);
-                self.persistence_healthy.store(true, Ordering::Release);
+                let recovered = !self.persistence_healthy.swap(true, Ordering::AcqRel);
+                self.reports
+                    .last_checkpoint_ok
+                    .store(true, Ordering::Release);
                 gauge!("recached_persistence_healthy").set(1.0);
                 gauge!("recached_last_successful_save_timestamp_seconds")
                     .set(now_unix_secs() as f64);
                 counter!("recached_snapshot_saves_total", "status" => "success").increment(1);
+                let path = &self.snap.path;
+                let ms = elapsed.as_millis();
+                report.push(
+                    Level::Info,
+                    Topic::Persistence,
+                    match entries {
+                        Some(count) => {
+                            format!("Snapshot saved: {count} entries → {path:?} ({bytes} bytes, {ms} ms)")
+                        }
+                        None => format!(
+                            "Snapshot saved from a full synchronization → {path:?} ({bytes} bytes, \
+                             {ms} ms)"
+                        ),
+                    },
+                );
+                if self.aof.is_some() {
+                    report.push(
+                        Level::Info,
+                        Topic::Persistence,
+                        "AOF truncated after snapshot save".to_string(),
+                    );
+                }
+                if recovered {
+                    let since = self
+                        .reports
+                        .unhealthy_since
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
+                    let (failures, secs) = since.map_or((0, 0.0), |(at, before)| {
+                        (
+                            self.persistence_failures
+                                .load(Ordering::Relaxed)
+                                .saturating_sub(before),
+                            at.elapsed().as_secs_f64(),
+                        )
+                    });
+                    report.push(
+                        Level::Info,
+                        Topic::Persistence,
+                        format!(
+                            "persistence healthy again after {failures} failure(s) over {secs:.1} s"
+                        ),
+                    );
+                }
                 Ok(())
             }
             Err(e) => {
                 counter!("recached_snapshot_saves_total", "status" => "error").increment(1);
-                self.record_persistence_failure("snapshot", &e);
+                self.reports
+                    .last_checkpoint_ok
+                    .store(false, Ordering::Release);
+                self.latch_unhealthy("snapshot");
+                // Never rate limited: a checkpoint's result is always
+                // logged, once the barrier is released.
+                report.push(
+                    Level::Error,
+                    Topic::Persistence,
+                    format!(
+                        "persistence failure; client writes are disabled (operation snapshot: \
+                         {}; after {} ms)",
+                        crate::oplog::one_line(&e),
+                        elapsed.as_millis()
+                    ),
+                );
                 Err(e)
             }
         }
