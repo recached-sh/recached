@@ -186,6 +186,7 @@ async fn a_replica_counts_every_replicated_record_as_a_change() {
         LiveQueryStats::default(),
         0,
         RouteStatsSnapshot::default(),
+        &NodeStatus::default(),
     );
     assert!(
         body.contains(&format!("rdb_changes_since_last_save:{want}\r\n")),

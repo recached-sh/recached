@@ -257,6 +257,11 @@ async fn a_replica_logs_each_group_as_one_group_and_restarts_whole() {
     let replica = replica_with_files(&dir).await;
     let _following = follow_on_own_thread(&replica, serve_replicas(&primary).await);
     let mut client = WsClient::connect(primary.ws).await;
+    // Streamed, not carried by the full sync: wait for the sync first. The
+    // test used to rely on the replica connecting before these writes, and
+    // otherwise found no group in the AOF (6O-I9: a timing change exposed it).
+    client.cmd(&["SET", "rg:synced", "1"]).await;
+    wait_for(&replica.store, "rg:synced", bulk("1")).await;
     client.cmd(&["SET", "rg:x", "gone", "PX", "1"]).await;
     tokio::time::sleep(Duration::from_millis(5)).await;
     exec(
@@ -269,7 +274,6 @@ async fn a_replica_logs_each_group_as_one_group_and_restarts_whole() {
     )
     .await;
     wait_for(&replica.store, "rg:b", bulk("1")).await;
-    let words: Vec<String> = aof_words(&dir).into_iter().map(|(_, w)| w).collect();
     let begin = format!(
         "RECACHED-CHECKPOINT {}",
         Control::TxnBegin { count: 4 }.id()
@@ -278,6 +282,16 @@ async fn a_replica_logs_each_group_as_one_group_and_restarts_whole() {
         "RECACHED-CHECKPOINT {}",
         Control::TxnCommit { count: 4 }.id()
     );
+    // Applied, then logged: wait for the log too. Read at once, the file
+    // could still lack the group on a loaded runner.
+    let mut words: Vec<String> = Vec::new();
+    for _ in 0..200 {
+        words = aof_words(&dir).into_iter().map(|(_, w)| w).collect();
+        if words.contains(&commit) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let at = words.iter().position(|w| *w == begin).expect("a group");
     assert_eq!(
         words[at..=at + 5],
