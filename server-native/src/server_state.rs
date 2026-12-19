@@ -56,6 +56,122 @@ pub(crate) struct ServerState {
     pub(crate) persistence_failures: AtomicU64,
 }
 
+/// The longest a failed autosave waits before it is retried.
+pub(crate) const AUTOSAVE_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The delay before retrying an autosave after its `failures`-th failure in
+/// a row: 10 s × 2^(failures − 1), capped at 300 s, drawn from its upper
+/// half, so the first retry comes 5–10 s after the failure (6O-I9 C-3). A failed autosave used to be retried at the next 1 s tick,
+/// running a whole checkpoint under the all-write barrier every second for
+/// as long as the disk stayed full. Redis waits 5 s after a failed
+/// background save, the floor here; a checkpoint here holds the write
+/// barrier, so the wait also grows. After a failed checkpoint writes are
+/// refused (`MISCONF`) until one succeeds: once the disk is fixed, `SAVE`
+/// recovers at once, the paced autosave within its current delay.
+pub(crate) fn autosave_retry_delay(failures: u32, jitter: f64) -> std::time::Duration {
+    let first = std::time::Duration::from_secs(10);
+    let d = first
+        .checked_mul(
+            1u32.checked_shl(failures.saturating_sub(1))
+                .unwrap_or(u32::MAX),
+        )
+        .unwrap_or(AUTOSAVE_RETRY_CAP)
+        .min(AUTOSAVE_RETRY_CAP);
+    equal_jitter(d, jitter)
+}
+
+/// The autosave's retry pacing: after a failure, no attempt before its
+/// delay has passed. Any successful checkpoint (an operator's `SAVE`, a
+/// replica's full sync) ends the run. `SAVE`, `BGSAVE` and the shutdown save
+/// are never paced: only the autosave consults this.
+#[derive(Debug, Default)]
+pub(crate) struct AutosavePacing {
+    failures: u32,
+    not_before_ms: u64,
+    last_save_seen: i64,
+}
+
+impl AutosavePacing {
+    /// Whether an attempt may run at `now_ms`, given `last_save` now.
+    pub(crate) fn may_attempt(&mut self, now_ms: u64, last_save: i64) -> bool {
+        if last_save > self.last_save_seen {
+            self.last_save_seen = last_save;
+            self.failures = 0;
+            self.not_before_ms = 0;
+        }
+        now_ms >= self.not_before_ms
+    }
+
+    /// An attempt at `now_ms` failed: the time before which none runs.
+    pub(crate) fn failed(&mut self, now_ms: u64, jitter: f64) -> u64 {
+        self.failures = self.failures.saturating_add(1);
+        let delay = autosave_retry_delay(self.failures, jitter);
+        self.not_before_ms =
+            now_ms.saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
+        self.not_before_ms
+    }
+
+    pub(crate) fn succeeded(&mut self, last_save: i64) {
+        self.failures = 0;
+        self.not_before_ms = 0;
+        self.last_save_seen = last_save;
+    }
+}
+
+/// Whether an autosave is due at `now` (Unix seconds): some change since
+/// the last checkpoint, and a `RECACHED_SAVE` condition met.
+pub(crate) fn autosave_due(
+    now: i64,
+    last_save: i64,
+    dirty: u64,
+    conditions: &[SaveCondition],
+) -> bool {
+    let elapsed = u64::try_from(now.saturating_sub(last_save)).unwrap_or(0);
+    dirty > 0
+        && conditions
+            .iter()
+            .any(|c| elapsed >= c.secs && dirty >= c.changes)
+}
+
+/// The autosave task: every second, a checkpoint when [`autosave_due`] and
+/// its retry pacing allows (6O-I9 C-3).
+pub(crate) async fn run_autosave(
+    store: Arc<KeyValueStore>,
+    state: Arc<ServerState>,
+    conditions: Vec<SaveCondition>,
+) {
+    let mut pacing = AutosavePacing::default();
+    let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(1));
+    ticker.tick().await; // skip immediate first tick
+    loop {
+        ticker.tick().await;
+        let last_save = state.snap.last_save.load(Ordering::Relaxed);
+        if !pacing.may_attempt(mono_ms(), last_save) {
+            continue;
+        }
+        state
+            .replicas
+            .retry
+            .autosave_not_before_ms
+            .store(0, Ordering::Release);
+        if !autosave_due(now_unix_secs(), last_save, store.dirty_count(), &conditions) {
+            continue;
+        }
+        match state.save(&store).await {
+            Ok(()) => pacing.succeeded(state.snap.last_save.load(Ordering::Relaxed)),
+            Err(_) => {
+                let jitter = rand::Rng::random::<f64>(&mut rand::rng());
+                let not_before = pacing.failed(mono_ms(), jitter);
+                state
+                    .replicas
+                    .retry
+                    .autosave_not_before_ms
+                    .store(not_before, Ordering::Release);
+            }
+        }
+    }
+}
+
 /// Set key → member → connections holding that membership.
 pub(crate) type EphemeralMembers = HashMap<String, HashMap<String, HashSet<u64>>>;
 
@@ -482,6 +598,10 @@ impl ServerState {
         let _all_writes = self.replicas.lock_all_writes().await;
         store.set_follower(false);
         self.is_replica.store(false, Ordering::Relaxed);
+        // A replica waiting out its reconnect back-off stops following now,
+        // not when the wait ends (6O-I9 C-1). A stored permit if it is not
+        // waiting yet: it checks the role before it waits.
+        self.replicas.promoted.notify_one();
         info!("REPLICAOF NO ONE: promoted to primary — writes now accepted");
         // A follower does not enforce its caps, so it may be far above them.
         // The first write that needs room evicts down to them in one go (6L

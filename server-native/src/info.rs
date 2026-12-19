@@ -105,6 +105,14 @@ pub(crate) struct ReplInfo {
     pub(crate) queue_disconnects: u64,
     pub(crate) syncs_partial: u64,
     pub(crate) syncs_full: u64,
+    /// On a replica: consecutive failed attempts of its last failure's
+    /// class, the time to its next attempt while it waits, and that class
+    /// (6O-I9 C-6).
+    pub(crate) sync_attempts: u32,
+    pub(crate) next_retry_ms: u64,
+    pub(crate) last_error_class: &'static str,
+    /// Seconds until a failed autosave is retried, while it is paced.
+    pub(crate) autosave_next_attempt_s: u64,
 }
 
 /// Last keyspace walk, refreshed every 5s by the metrics sampler.
@@ -760,10 +768,12 @@ pub(crate) fn render_info(
                      rdb_changes_since_last_save:{}\r\n\
                      rdb_last_save_time:{}\r\n\
                      rdb_bgsave_in_progress:0\r\n\
+                     recached_autosave_next_attempt_s:{}\r\n\
                      aof_enabled:{}\r\n\
                      {}",
                     store.dirty_count(),
                     last_save,
+                    repl.autosave_next_attempt_s,
                     u8::from(facts.aof_enabled),
                     if facts.aof_enabled {
                         format!(
@@ -808,7 +818,8 @@ pub(crate) fn render_info(
                      recached_replication_send_queue_bytes_peak:{}\r\n\
                      recached_replication_queue_disconnects:{}\r\n\
                      recached_replication_syncs_partial:{}\r\n\
-                     recached_replication_syncs_full:{}\r\n",
+                     recached_replication_syncs_full:{}\r\n\
+                     {}",
                     if is_replica { "slave" } else { "master" },
                     repl.connected,
                     repl.connected,
@@ -823,6 +834,16 @@ pub(crate) fn render_info(
                     repl.queue_disconnects,
                     repl.syncs_partial,
                     repl.syncs_full,
+                    if is_replica {
+                        format!(
+                            "recached_replica_sync_attempts:{}\r\n\
+                             recached_replica_next_retry_ms:{}\r\n\
+                             recached_replica_last_error_class:{}\r\n",
+                            repl.sync_attempts, repl.next_retry_ms, repl.last_error_class,
+                        )
+                    } else {
+                        String::new()
+                    },
                 )
             }
             "keyspace" => {

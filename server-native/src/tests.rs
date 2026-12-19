@@ -4247,6 +4247,7 @@ fn info_replication_reports_both_redis_and_recached_spellings() {
         queue_disconnects: 2,
         syncs_partial: 3,
         syncs_full: 1,
+        ..ReplInfo::default()
     };
     let primary = parse_info(&render_info(
         &[],
@@ -6841,6 +6842,7 @@ mod repl_cpu_bench;
 mod repl_sender_batching;
 mod replica_6l;
 mod replica_atomicity_6oi;
+mod replica_backoff_6oi9;
 mod replica_expirylog_6oh;
 mod replication_dedup;
 mod replication_framing_6oi;
