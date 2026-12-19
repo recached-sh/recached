@@ -287,7 +287,7 @@ async fn a_replica_logs_each_group_as_one_group_and_restarts_whole() {
     let mut words: Vec<String> = Vec::new();
     for _ in 0..200 {
         words = aof_words(&dir).into_iter().map(|(_, w)| w).collect();
-        if words.iter().any(|w| *w == commit) {
+        if words.contains(&commit) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
