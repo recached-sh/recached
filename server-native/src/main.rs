@@ -876,27 +876,11 @@ async fn run(
 
     // ── autosave ──────────────────────────────────────────────────────────
     if !save_conditions.is_empty() {
-        let store_snap = Arc::clone(&store);
-        let state_snap = Arc::clone(&state);
-        let conditions = save_conditions;
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(1));
-            ticker.tick().await; // skip immediate first tick
-            loop {
-                ticker.tick().await;
-                let now = now_unix_secs();
-                let last = state_snap.snap.last_save.load(Ordering::Relaxed);
-                let elapsed = now.saturating_sub(last).max(0) as u64;
-                let dirty = store_snap.dirty_count();
-                if dirty > 0
-                    && conditions
-                        .iter()
-                        .any(|c| elapsed >= c.secs && dirty >= c.changes)
-                {
-                    let _ = state_snap.save(&store_snap).await;
-                }
-            }
-        });
+        tokio::spawn(run_autosave(
+            Arc::clone(&store),
+            Arc::clone(&state),
+            save_conditions,
+        ));
         info!("Autosave active → {:?}", snap_cfg.path);
     } else {
         info!(
