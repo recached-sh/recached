@@ -345,6 +345,36 @@ fn always_torn_write_stops_and_the_file_replays() {
     assert_eq!(boom, Value::BulkString(None), "the torn frame was cut");
 }
 
+/// 6O-I9 T-C7: the fail-stop's line is never rate limited, and the relayed
+/// line before it, the torn frame it cut back, still reaches the log: the
+/// fail-stop flushes the relay before it exits.
+#[test]
+fn always_fail_stop_is_never_rate_limited_and_keeps_its_context() {
+    let dir = scratch("tc7");
+    let mut server = start(
+        &dir,
+        Opts {
+            fault: Some("torn:9:enospc@boom"),
+            ..ALWAYS
+        },
+    );
+    let mut c = Conn::open(&server.addr);
+    assert_eq!(c.cmd(&["SET", "a", "1"]), Some(ok()));
+    assert_eq!(c.cmd(&["SET", "boom", "1"]), None);
+    server.expect_fail_stop();
+    let log = std::fs::read_to_string(&server.log).unwrap_or_default();
+    assert!(
+        log.contains("AOF write failed after 9 byte(s); cut the torn frame back"),
+        "the relayed cut-back line was lost at the stop; log:\n{log}"
+    );
+    assert!(
+        log.contains("Can't recover from an AOF write error"),
+        "the fail-stop's own line; log:\n{log}"
+    );
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn always_fsync_failure_stops_without_acknowledging() {
     // The frame reached the file, so after the restart the write may

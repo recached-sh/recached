@@ -45,6 +45,7 @@ async fn durable_state(dir: &Path) -> Arc<ServerState> {
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     })
 }
 
