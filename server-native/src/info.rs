@@ -85,6 +85,64 @@ pub(crate) fn generate_run_id() -> String {
 /// The registry's depth and lag accessors are async (they lock per-replica
 /// queues), and `render_info` is a pure synchronous formatter so it stays
 /// trivially testable — so the caller awaits them and passes the results in.
+/// What a node reports about its own persistence and, on a replica, its
+/// link to the primary (6O-I9 C-6). Read from `ServerState` by the caller,
+/// so `render_info` stays a pure formatter.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NodeStatus {
+    pub(crate) persistence: PersistenceStatus,
+    pub(crate) link: Option<ReplicaLinkInfo>,
+}
+
+impl NodeStatus {
+    pub(crate) fn of(state: &ServerState) -> Self {
+        NodeStatus {
+            persistence: state.persistence_status(),
+            link: state.replicas.link.info(),
+        }
+    }
+}
+
+/// `master_host` and `master_port` from a `host:port` address; the whole
+/// address and 0 when it has no port.
+fn split_host_port(addr: &str) -> (&str, u16) {
+    match addr.rsplit_once(':') {
+        Some((host, port)) => match port.parse() {
+            Ok(port) => (host, port),
+            Err(_) => (addr, 0),
+        },
+        None => (addr, 0),
+    }
+}
+
+/// The `master_*` fields of a replica's `INFO replication`, Redis's names.
+fn replica_link_fields(link: &ReplicaLinkInfo) -> String {
+    let (host, port) = split_host_port(&link.primary);
+    let mut out = format!(
+        "master_host:{host}\r\n\
+         master_port:{port}\r\n\
+         master_link_status:{}\r\n\
+         master_last_io_seconds_ago:{}\r\n\
+         master_sync_in_progress:{}\r\n",
+        if link.up { "up" } else { "down" },
+        link.last_io_seconds_ago
+            .map_or(-1, |s| i64::try_from(s).unwrap_or(i64::MAX)),
+        u8::from(link.syncing),
+    );
+    if !link.up {
+        out.push_str(&format!(
+            "master_link_down_since_seconds:{}\r\n",
+            link.down_since_seconds
+                .map_or(-1, |s| i64::try_from(s).unwrap_or(i64::MAX))
+        ));
+    }
+    out.push_str(&format!(
+        "recached_replica_last_error:{}\r\n",
+        link.last_error
+    ));
+    out
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ReplInfo {
     pub(crate) connected: usize,
@@ -680,6 +738,7 @@ pub(crate) fn render_info(
     live_queries: LiveQueryStats,
     watched_keys: u64,
     routes: RouteStatsSnapshot,
+    node: &NodeStatus,
 ) -> String {
     let wanted: Vec<&str> = if sections.is_empty()
         || sections
@@ -763,18 +822,28 @@ pub(crate) fn render_info(
                 // server can serve traffic. Recached loads its snapshot before
                 // it binds a listener, so a client that can reach us is never
                 // looking at a loading server: the answer is always 0.
+                // `rdb_last_bgsave_status` and `aof_last_write_status` are
+                // Redis's names for what a monitor alerts on; Redis prints
+                // both whether or not the AOF is enabled (6O-I9 C-6).
+                let status = |ok: bool| if ok { "ok" } else { "err" };
                 format!(
                     "loading:0\r\n\
                      rdb_changes_since_last_save:{}\r\n\
                      rdb_last_save_time:{}\r\n\
                      rdb_bgsave_in_progress:0\r\n\
                      recached_autosave_next_attempt_s:{}\r\n\
+                     rdb_last_bgsave_status:{}\r\n\
                      aof_enabled:{}\r\n\
+                     aof_last_write_status:{}\r\n\
+                     recached_persistence_healthy:{}\r\n\
                      {}",
                     store.dirty_count(),
                     last_save,
                     repl.autosave_next_attempt_s,
+                    status(node.persistence.last_checkpoint_ok),
                     u8::from(facts.aof_enabled),
+                    status(node.persistence.aof_last_write_ok),
+                    u8::from(node.persistence.healthy),
                     if facts.aof_enabled {
                         format!(
                             "recached_aof_fanout:{}\r\n{}",
@@ -806,6 +875,7 @@ pub(crate) fn render_info(
                 // `replica` names are emitted alongside it.
                 format!(
                     "role:{}\r\n\
+                     {}\
                      connected_slaves:{}\r\n\
                      connected_replicas:{}\r\n\
                      recached_replication_queue_depth:{}\r\n\
@@ -821,6 +891,10 @@ pub(crate) fn render_info(
                      recached_replication_syncs_full:{}\r\n\
                      {}",
                     if is_replica { "slave" } else { "master" },
+                    match (&node.link, is_replica) {
+                        (Some(link), true) => replica_link_fields(link),
+                        _ => String::new(),
+                    },
                     repl.connected,
                     repl.connected,
                     repl.queue_depth,

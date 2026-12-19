@@ -485,6 +485,7 @@ async fn info_reports_the_replicas_back_off() {
         LiveQueryStats::default(),
         0,
         RouteStatsSnapshot::default(),
+        &NodeStatus::of(&replica.state),
     );
     link.abort();
     assert!(

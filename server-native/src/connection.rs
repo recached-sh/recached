@@ -878,12 +878,13 @@ async fn handle_tcp_halves<R, W>(
                                                     // guards, so a write to a watched key that was in flight
                                                     // has finished notifying (and overflowing) already.
                                                     if overflow_rx.try_recv().is_ok() {
-                                                        warn!("TCP conn {} notification queue overflowed before EXEC; disconnecting", conn_id);
                                                         // The replies of the batch's earlier
                                                         // commands, which did run, still leave;
                                                         // EXEC's never does. The guards go first:
-                                                        // EXEC ran nothing under them.
+                                                        // EXEC ran nothing under them. Logged
+                                                        // after them (6O-I9 C-8a).
                                                         drop(_write_guards);
+                                                        warn!("TCP conn {} notification queue overflowed before EXEC; disconnecting", conn_id);
                                                         let _ = writer.flush().await;
                                                         break 'outer;
                                                     }
@@ -1163,6 +1164,7 @@ async fn handle_tcp_halves<R, W>(
                                                         watch_registry.live_query_stats(),
                                                         watch_registry.watched_keys.load(Ordering::Relaxed) as u64,
                                                         tx.stats(),
+                                                        &NodeStatus::of(&state),
                                                     );
                                                     let resp = Value::BulkString(Some(body.into_bytes())).serialize();
                                                     if writer.write_all(&resp).await.is_err() { break 'outer; }
@@ -2068,6 +2070,8 @@ pub(crate) async fn handle_ws<S>(
                                         // disconnected, and a watched key may have changed with
                                         // nothing queued. EXEC must not commit first.
                                         if overflow_rx.try_recv().is_ok() {
+                                            // Logged after the barrier is released (6O-I9 C-8a).
+                                            drop(_write_guards);
                                             warn!("WS conn {} notification queue overflowed before EXEC; disconnecting", conn_id);
                                             break 'outer;
                                         }
@@ -2486,6 +2490,7 @@ pub(crate) async fn handle_ws<S>(
                                             watch_registry.live_query_stats(),
                                             watch_registry.watched_keys.load(Ordering::Relaxed) as u64,
                                             tx.stats(),
+                                            &NodeStatus::of(&state),
                                         );
                                         ws_send!(&Value::BulkString(Some(body.into_bytes())).serialize());
                                         continue 'outer;

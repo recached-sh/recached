@@ -43,6 +43,7 @@ mod clients;
 mod config;
 mod connection;
 mod info;
+mod oplog;
 mod persistence;
 mod propagation;
 mod pubsub;
@@ -836,6 +837,7 @@ async fn run(
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     });
     gauge!("recached_persistence_healthy").set(1.0);
 
@@ -864,8 +866,9 @@ async fn run(
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             loop {
                 interval.tick().await;
-                if let Err(e) = aof_flush.flush().await {
-                    state_flush.record_persistence_failure("aof_fsync", &e);
+                match aof_flush.flush().await {
+                    Ok(()) => state_flush.reports.limiter.succeeded("aof_fsync"),
+                    Err(e) => state_flush.record_persistence_failure("aof_fsync", &e),
                 }
             }
         });
@@ -1026,6 +1029,12 @@ async fn run(
                 counter!("recached_evictions_total").absolute(store_m.evicted_count());
                 counter!("recached_persistence_errors_total", "operation" => "all")
                     .absolute(state_m.persistence_failures.load(Ordering::Relaxed));
+                // A burst of failures that stopped is summarized now rather
+                // than at the next failure (6O-I9 C-4).
+                state_m.reports.limiter.tick();
+                if let Some(aof) = &state_m.aof {
+                    aof.tick_reports();
+                }
                 let last_save = state_m.snap.last_save.load(Ordering::Relaxed);
                 gauge!("recached_last_save_age_seconds")
                     .set(now_unix_secs().saturating_sub(last_save).max(0) as f64);
@@ -1228,11 +1237,18 @@ async fn run(
             }
 
             _ = &mut shutdown_rx => {
-                info!("Shutdown signal received, saving final snapshot...");
+                // Relayed, then flushed with a bound: a log reader that
+                // stopped must neither hold the final save's writes (6O-I9
+                // C-8a) nor keep the process from exiting.
+                use oplog::{Level, Topic, emit};
+                emit(Level::Info, Topic::Server, "Shutdown signal received, saving final snapshot...".to_string());
                 match state.save(&store).await {
-                    Ok(()) => info!("Done. Goodbye."),
-                    Err(e) => error!(error = %e, "final snapshot failed; shutting down with the existing persistence files intact"),
+                    Ok(()) => emit(Level::Info, Topic::Server, "Done. Goodbye.".to_string()),
+                    Err(e) => emit(Level::Error, Topic::Server, format!("final snapshot failed; shutting down with the existing persistence files intact ({e})")),
                 }
+                // Nothing is written if the flush times out: stderr is
+                // often the same stalled pipe, and the process must exit.
+                let _ = tokio::task::spawn_blocking(|| oplog::flush(SHUTDOWN_LOG_FLUSH)).await;
                 break;
             }
         }

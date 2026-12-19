@@ -68,6 +68,7 @@ async fn spawn_server_cfg(
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -391,6 +392,7 @@ async fn checkpoint_reseeds_live_ephemeral_keys_before_later_mutations() {
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     });
     let store = KeyValueStore::new();
     assert_eq!(
@@ -1013,6 +1015,7 @@ async fn integration_aof_replay() {
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     });
 
     // Simulate writes captured by AOF
@@ -1197,6 +1200,7 @@ fn state_with_snapshot_path(path: PathBuf) -> Arc<ServerState> {
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     })
 }
 
@@ -1521,6 +1525,7 @@ async fn integration_replica_receives_write() {
             save_lock: tokio::sync::Mutex::new(()),
             persistence_healthy: AtomicBool::new(true),
             persistence_failures: AtomicU64::new(0),
+            reports: PersistenceReports::default(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1583,6 +1588,7 @@ async fn integration_replica_receives_write() {
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     });
     let rs = Arc::clone(&replica_store);
     let rst = Arc::clone(&replica_state);
@@ -1878,6 +1884,7 @@ async fn integration_connection_limit() {
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2005,6 +2012,7 @@ async fn integration_failover_timeout_does_not_promote() {
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     });
     let replica_store = Arc::new(KeyValueStore::new());
     let rs = Arc::clone(&replica_store);
@@ -2201,6 +2209,7 @@ async fn ws_closes_a_client_whose_mutation_stream_developed_a_gap() {
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2307,6 +2316,7 @@ pub(super) async fn spawn_ws_server_policy(
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3886,6 +3896,7 @@ fn info_publishes_the_cluster_flag_that_cluster_info_cannot() {
         LiveQueryStats::default(),
         0,
         RouteStatsSnapshot::default(),
+        &NodeStatus::default(),
     );
     assert!(body.contains("# Cluster\r\n"), "section header: {body:?}");
     assert!(body.contains("cluster_enabled:0"), "{body:?}");
@@ -3903,6 +3914,7 @@ fn info_publishes_the_cluster_flag_that_cluster_info_cannot() {
         LiveQueryStats::default(),
         0,
         RouteStatsSnapshot::default(),
+        &NodeStatus::default(),
     );
     assert!(default.contains("cluster_enabled:0"), "{default:?}");
 }
@@ -4113,6 +4125,7 @@ fn info_for(sections: &[&str], store: &KeyValueStore) -> String {
         LiveQueryStats::default(),
         0,
         RouteStatsSnapshot::default(),
+        &NodeStatus::default(),
     )
 }
 
@@ -4260,6 +4273,7 @@ fn info_replication_reports_both_redis_and_recached_spellings() {
         LiveQueryStats::default(),
         0,
         RouteStatsSnapshot::default(),
+        &NodeStatus::default(),
     ));
     assert_eq!(primary[&("replication".into(), "role".into())], "master");
     // Tooling greps for `connected_slaves`; the modern alias ships too.
@@ -4309,6 +4323,7 @@ fn info_replication_reports_both_redis_and_recached_spellings() {
         LiveQueryStats::default(),
         0,
         RouteStatsSnapshot::default(),
+        &NodeStatus::default(),
     ));
     // Redis still spells a replica `slave` in INFO, and clients match on it.
     assert_eq!(replica[&("replication".into(), "role".into())], "slave");
@@ -6294,6 +6309,7 @@ async fn failed_checkpoint_keeps_dirty_state_and_aof_until_recovery() {
         save_lock: tokio::sync::Mutex::new(()),
         persistence_healthy: AtomicBool::new(true),
         persistence_failures: AtomicU64::new(0),
+        reports: PersistenceReports::default(),
     };
 
     assert!(state.save(&store).await.is_err());
@@ -6833,8 +6849,10 @@ mod expiry_replay_6of;
 mod frame_encoding_6oa;
 mod integration_6nc;
 mod live_query_6k;
+mod log_stall_6oi9;
 mod mset_atomicity;
 mod multitenant;
+mod persistence_reports_6oi9;
 mod qsub_aof_cut;
 mod repl_6l_cpu;
 mod repl_ack_read;
