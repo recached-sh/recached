@@ -161,6 +161,12 @@ pub(crate) struct ReplHub {
     /// Whether this node, a replica, follows a primary that negotiated
     /// `expirylog` (6O-H): set by its synchronizations.
     pub(crate) upstream_expirylog: AtomicBool,
+    /// On a replica: its reconnect back-off, as `INFO` reports it, and the
+    /// autosave's retry pacing (6O-I9 C-1 to C-3, C-6).
+    pub(crate) retry: RetryState,
+    /// Notified by `REPLICAOF NO ONE`: a replica waiting out a long
+    /// back-off stops following at once, not when it wakes.
+    pub(crate) promoted: tokio::sync::Notify,
     /// On a replica: when its last full synchronization was installed, in
     /// Unix seconds; 0 if never. The autosave clock starts there too (6O-I9
     /// A1-b): a replica without an AOF writes no files at a full sync, so
@@ -716,6 +722,8 @@ impl ReplHub {
             dedup: AtomicBool::new(true),
             upstream_dedup: AtomicBool::new(false),
             upstream_expirylog: AtomicBool::new(false),
+            retry: RetryState::default(),
+            promoted: tokio::sync::Notify::new(),
             last_full_sync: AtomicI64::new(0),
             diverged: AtomicBool::new(false),
             link: ReplicaLink::default(),
@@ -744,7 +752,12 @@ impl ReplHub {
         let send_queue_peak = self.send_queue_peak();
         let send_deferred = self.send_deferred();
         let (syncs_partial, syncs_full) = self.syncs();
+        let retry = self.retry.info();
         ReplInfo {
+            sync_attempts: retry.attempts,
+            next_retry_ms: retry.next_retry_ms,
+            last_error_class: retry.last_class,
+            autosave_next_attempt_s: retry.autosave_next_attempt_s,
             connected: self.count.load(Ordering::Relaxed),
             queue_depth: self.max_queue_depth().await,
             lag_frames: self.max_lag_frames().await,
@@ -2251,7 +2264,7 @@ pub(crate) async fn run_repl_client(
     watches: WatchRegistry,
     tls: Option<(TlsConnector, String)>,
 ) {
-    let mut backoff_secs = 2u64;
+    let mut backoff = ReconnectBackoff::default();
     let mut resume = ReplResume::default();
     state.replicas.link.following(&primary_addr);
     if failover_timeout_secs.is_some() {
@@ -2259,12 +2272,18 @@ pub(crate) async fn run_repl_client(
             "RECACHED_FAILOVER_TIMEOUT is ignored: automatic promotion without quorum or fencing can create split brain; fence the old primary, then use REPLICAOF NO ONE"
         );
     }
+    let retry = &state.replicas.retry;
 
     loop {
         // Stop after an operator promotes this replica with REPLICAOF NO ONE.
         if !state.is_replica() {
             return;
         }
+        // A checkpoint that succeeded since the last attempt ended (an
+        // operator's SAVE, an autosave) ends a run of local failures.
+        backoff.observe_last_save(state.snap.last_save.load(Ordering::Acquire));
+        retry.streaming_since_ms.store(0, Ordering::Release);
+        let mut outcome = AttemptOutcome::default();
 
         // The link's lines go through the relay (6O-I9 C-8a): on a node
         // with one worker thread, a blocked log reader would otherwise stop
@@ -2273,13 +2292,13 @@ pub(crate) async fn run_repl_client(
             Level::Info,
             format!("Replica: connecting to primary at {primary_addr}"),
         );
-        match TcpStream::connect(&primary_addr).await {
+        let failure = match TcpStream::connect(&primary_addr).await {
             Err(e) => {
                 state.replicas.link.down(&e);
                 link_line(Level::Warn, format!("Replica: connect failed: {e}"));
+                ReconnectClass::Transport
             }
             Ok(socket) => {
-                backoff_secs = 2;
                 // As on the primary's side: no Nagle delay on small frames
                 // and acknowledgements.
                 let _ = socket.set_nodelay(true);
@@ -2347,20 +2366,314 @@ pub(crate) async fn run_repl_client(
                     }
                 };
 
-                if let Err(e) = result {
-                    state.replicas.link.down(&e);
-                    link_line(Level::Warn, format!("Replica: sync ended: {e}"));
-                    if e.kind() == ErrorKind::InvalidData {
-                        // A gap or invalid replicated command means the local
-                        // state cannot safely resume from its current offset.
-                        resume = ReplResume::default();
+                // How far the attempt got decides which runs end (see
+                // `ReconnectBackoff::failure`).
+                let since = retry.streaming_since_ms.load(Ordering::Acquire);
+                if since > 0 {
+                    outcome.synced = true;
+                    outcome.streamed = Duration::from_millis(mono_ms().saturating_sub(since));
+                }
+                match result {
+                    Err(e) => {
+                        state.replicas.link.down(&e);
+                        link_line(Level::Warn, format!("Replica: sync ended: {e}"));
+                        if e.kind() == ErrorKind::InvalidData {
+                            // A gap or invalid replicated command means the local
+                            // state cannot safely resume from its current offset.
+                            resume = ReplResume::default();
+                        }
+                        classify_failure(&e)
                     }
+                    // `sync_from_primary` streams until the link fails.
+                    Ok(()) => ReconnectClass::Transport,
                 }
             }
-        }
+        };
 
-        tokio::time::sleep(tokio::time::Duration::from_secs(backoff_secs)).await;
-        backoff_secs = (backoff_secs * 2).min(30);
+        outcome.last_save = state.snap.last_save.load(Ordering::Acquire);
+        let jitter = rand::Rng::random::<f64>(&mut rand::rng());
+        let delay = backoff.failure(failure, outcome, jitter);
+        retry.waiting(failure, backoff.attempts(failure), delay);
+        counter!("recached_replica_reconnects_total", "class" => failure.as_str()).increment(1);
+        gauge!("recached_replica_backoff_seconds").set(delay.as_secs_f64());
+        // Checked again before sleeping, and the sleep ends early on a
+        // promotion: with a 300 s cap, waiting it out would keep a promoted
+        // node following its old primary for minutes.
+        if !state.is_replica() {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = state.replicas.promoted.notified() => {}
+        }
+        retry.woke();
+        gauge!("recached_replica_backoff_seconds").set(0.0);
+    }
+}
+
+/// Why a replica's attempt to follow its primary ended, which sets how long
+/// it waits before the next (6O-I9 C-1). A short wait is what keeps a
+/// transport failure cheap (a reconnect inside the primary's backlog
+/// resumes partially); waiting longer only turns that into a full sync. A
+/// failure that the next attempt will most likely repeat (a full sync whose
+/// checkpoint failed, a primary that refuses this replica) costs the
+/// primary a snapshot under its all-write barrier each time, so those back
+/// off much further.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReconnectClass {
+    /// The link: refused, reset, closed, timed out, a TLS handshake, the
+    /// primary's queue-overflow disconnect.
+    Transport,
+    /// This replica's own persistence: the full sync's checkpoint failed, or
+    /// a replicated transaction failed to apply.
+    Local,
+    /// The primary refused this replica (password, mode), or sent what it
+    /// cannot follow (an unsupported protocol, invalid data).
+    Protocol,
+}
+
+impl ReconnectClass {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ReconnectClass::Transport => "transport",
+            ReconnectClass::Local => "local",
+            ReconnectClass::Protocol => "protocol",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            ReconnectClass::Transport => 0,
+            ReconnectClass::Local => 1,
+            ReconnectClass::Protocol => 2,
+        }
+    }
+
+    /// The first delay's upper bound and the cap: a delay is drawn from the
+    /// upper half of `min(base × 2^k, cap)` ("equal jitter").
+    fn base_and_cap(self) -> (Duration, Duration) {
+        match self {
+            ReconnectClass::Transport => (Duration::from_secs(2), Duration::from_secs(30)),
+            ReconnectClass::Local | ReconnectClass::Protocol => {
+                (Duration::from_secs(10), Duration::from_secs(300))
+            }
+        }
+    }
+}
+
+/// An error a replica's own persistence caused, carried inside the
+/// `io::Error` the sync returns so [`classify_failure`] does not depend on
+/// its text.
+#[derive(Debug)]
+pub(crate) struct LocalFailure(String);
+
+impl std::fmt::Display for LocalFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LocalFailure {}
+
+pub(crate) fn local_failure(kind: ErrorKind, message: String) -> std::io::Error {
+    std::io::Error::new(kind, LocalFailure(message))
+}
+
+/// The class of a failed synchronization or link (6O-I9 C-1).
+pub(crate) fn classify_failure(error: &std::io::Error) -> ReconnectClass {
+    if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<LocalFailure>())
+    {
+        return ReconnectClass::Local;
+    }
+    // The socket's own failures: an operating-system error (an `EPERM` from
+    // a firewall is `PermissionDenied`), or the TLS layer's (a bad record
+    // mid-stream is `InvalidData`). The kinds below are the protocol's
+    // only when this server made them (6O-I9 review C1, F3).
+    if error.raw_os_error().is_some()
+        || error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<tokio_rustls::rustls::Error>())
+    {
+        return ReconnectClass::Transport;
+    }
+    match error.kind() {
+        ErrorKind::PermissionDenied | ErrorKind::Unsupported | ErrorKind::InvalidData => {
+            ReconnectClass::Protocol
+        }
+        _ => ReconnectClass::Transport,
+    }
+}
+
+/// A link that streamed at least this long was healthy: a failure after it
+/// starts a new run of transport failures (6O-I8: young links failed
+/// within 31–150 s of an install; a link past 60 s rarely did).
+pub(crate) const HEALTHY_LINK: Duration = Duration::from_secs(60);
+
+/// `d` drawn from its upper half, `[d/2, d]`, with `jitter` in `[0, 1)`:
+/// the floor keeps a minimum spacing, the spread breaks lock step between
+/// replicas that failed together.
+pub(crate) fn equal_jitter(d: Duration, jitter: f64) -> Duration {
+    let half = d / 2;
+    half + half.mul_f64(jitter.clamp(0.0, 1.0))
+}
+
+/// How far one attempt to follow the primary got, for
+/// [`ReconnectBackoff::failure`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AttemptOutcome {
+    /// The synchronization completed: the link was streaming.
+    pub(crate) synced: bool,
+    /// How long it streamed.
+    pub(crate) streamed: Duration,
+    /// `last_save` when the attempt ended.
+    pub(crate) last_save: i64,
+}
+
+/// Consecutive failures per [`ReconnectClass`], and the delay each next
+/// attempt waits (6O-I9 C-1, C-2). Before, any failure after a successful
+/// TCP connect retried after 2 s, indefinitely: a replica whose checkpoint
+/// kept failing took a full sync from its primary every 2 s. A connect no
+/// longer resets anything.
+///
+/// A run of failures ends on its own condition: a protocol run when a
+/// synchronization completes, a local run when a checkpoint succeeds. Not
+/// when the condition was met in the very attempt that failed in that
+/// class, though: a replica whose syncs complete and then fail the same way
+/// every time (a frame it rejects, a transaction it cannot apply after its
+/// install's checkpoint succeeded) must still back off, or it takes a full
+/// sync every few seconds forever (6O-I9 review C1, F1). A link that
+/// streamed for [`HEALTHY_LINK`] ends every run.
+#[derive(Debug, Default)]
+pub(crate) struct ReconnectBackoff {
+    attempts: [u32; 3],
+    last_save_seen: i64,
+}
+
+impl ReconnectBackoff {
+    /// Record a failure of `class` after an attempt that got as far as
+    /// `outcome`; the delay before the next attempt.
+    pub(crate) fn failure(
+        &mut self,
+        class: ReconnectClass,
+        outcome: AttemptOutcome,
+        jitter: f64,
+    ) -> Duration {
+        if outcome.streamed >= HEALTHY_LINK {
+            self.attempts = [0; 3];
+        } else {
+            if outcome.synced && class != ReconnectClass::Protocol {
+                self.attempts[ReconnectClass::Protocol.index()] = 0;
+            }
+            if outcome.last_save > self.last_save_seen && class != ReconnectClass::Local {
+                self.attempts[ReconnectClass::Local.index()] = 0;
+            }
+        }
+        self.last_save_seen = self.last_save_seen.max(outcome.last_save);
+        let k = &mut self.attempts[class.index()];
+        let (base, cap) = class.base_and_cap();
+        let d = base
+            .checked_mul(1u32.checked_shl(*k).unwrap_or(u32::MAX))
+            .unwrap_or(cap)
+            .min(cap);
+        *k = k.saturating_add(1);
+        equal_jitter(d, jitter)
+    }
+
+    /// Consecutive failures of `class` so far.
+    pub(crate) fn attempts(&self, class: ReconnectClass) -> u32 {
+        self.attempts[class.index()]
+    }
+
+    /// `last_save` as read before an attempt: a checkpoint that succeeded
+    /// since the last attempt ended a run of local failures.
+    pub(crate) fn observe_last_save(&mut self, last_save: i64) {
+        if last_save > self.last_save_seen {
+            if self.last_save_seen != 0 {
+                self.attempts[ReconnectClass::Local.index()] = 0;
+            }
+            self.last_save_seen = last_save;
+        }
+    }
+}
+
+/// Milliseconds on a monotonic clock (since its first use, plus one, so
+/// never 0): the back-off and pacing deadlines must not move with the wall
+/// clock (6O-I9 review C1, F9).
+pub(crate) fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    u64::try_from(
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+    .saturating_add(1)
+}
+
+/// A replica's retry state and the autosave's pacing, for `INFO` (6O-I9
+/// C-6). Written by the replication client and the autosave task.
+#[derive(Default)]
+pub(crate) struct RetryState {
+    attempts: std::sync::atomic::AtomicU32,
+    /// [`mono_ms`] of the next attempt while one is waited for; 0
+    /// otherwise.
+    next_retry_at_ms: AtomicU64,
+    /// 0 none, else `ReconnectClass::index() + 1` of the last failure.
+    last_class: std::sync::atomic::AtomicU8,
+    /// [`mono_ms`] when the current link began streaming; 0 while not.
+    pub(crate) streaming_since_ms: AtomicU64,
+    /// [`mono_ms`] before which a failed autosave is not retried; 0 while
+    /// not paced.
+    pub(crate) autosave_not_before_ms: AtomicU64,
+}
+
+/// [`RetryState`] as `INFO` reports it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RetryInfo {
+    pub(crate) attempts: u32,
+    pub(crate) next_retry_ms: u64,
+    pub(crate) last_class: &'static str,
+    pub(crate) autosave_next_attempt_s: u64,
+}
+
+impl RetryState {
+    fn waiting(&self, class: ReconnectClass, attempts: u32, delay: Duration) {
+        self.attempts.store(attempts, Ordering::Relaxed);
+        self.last_class
+            .store(class.index() as u8 + 1, Ordering::Relaxed);
+        let at = mono_ms().saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
+        self.next_retry_at_ms.store(at, Ordering::Release);
+    }
+
+    fn woke(&self) {
+        self.next_retry_at_ms.store(0, Ordering::Release);
+    }
+
+    /// The link streams: no failure is pending (the last class is kept, as
+    /// the last error's).
+    fn streaming(&self) {
+        self.attempts.store(0, Ordering::Relaxed);
+        self.streaming_since_ms.store(mono_ms(), Ordering::Release);
+    }
+
+    pub(crate) fn info(&self) -> RetryInfo {
+        let now = mono_ms();
+        let left = |at: u64| if at == 0 { 0 } else { at.saturating_sub(now) };
+        RetryInfo {
+            attempts: self.attempts.load(Ordering::Relaxed),
+            next_retry_ms: left(self.next_retry_at_ms.load(Ordering::Acquire)),
+            last_class: match self.last_class.load(Ordering::Relaxed) {
+                1 => ReconnectClass::Transport.as_str(),
+                2 => ReconnectClass::Local.as_str(),
+                3 => ReconnectClass::Protocol.as_str(),
+                _ => "",
+            },
+            autosave_next_attempt_s: left(self.autosave_not_before_ms.load(Ordering::Acquire))
+                .div_ceil(1000),
+        }
     }
 }
 
@@ -2737,9 +3050,10 @@ where
                     aof.leave_expiry_log();
                 }
                 *resume = ReplResume::default();
-                return Err(std::io::Error::other(format!(
-                    "checkpoint after a full synchronization failed: {error}"
-                )));
+                return Err(local_failure(
+                    ErrorKind::Other,
+                    format!("checkpoint after a full synchronization failed: {error}"),
+                ));
             }
             // The autosave clock restarts at the install (6O-I9 A1-b), and
             // a keyspace torn by a failed group is gone.
@@ -2830,6 +3144,8 @@ where
     resume.txn = with_txn;
     socket.write_all(&boundary.to_le_bytes()).await?;
     socket.flush().await?;
+    // Synchronized: from here the link streams (6O-I9 C-1, C-6).
+    state.replicas.retry.streaming();
     state.replicas.link.streaming();
 
     // 2. Stream write commands from primary, acknowledging applied offsets.
@@ -3337,7 +3653,9 @@ async fn apply_repl_group(
                  and {clients} WebSocket connection(s) closed)"
             ),
         );
-        return Err(protocol_error(failure));
+        // A local failure (6O-I9 C-1): retried as one, slower than a link
+        // that dropped. Still `InvalidData`, so the resume point resets.
+        return Err(local_failure(ErrorKind::InvalidData, failure));
     }
     // Logged first, then announced, as a write on the primary is. Not
     // cancellation-safe past this point (review C L3): dropped here, the
