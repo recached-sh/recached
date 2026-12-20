@@ -255,16 +255,25 @@ const REPL_RECV_BUFFER_BYTES: usize = 64 * 1024;
 /// full sync, and another. Bounded: past this, the replica stops reading,
 /// as it did before.
 const REPL_READ_AHEAD_MAX_BYTES: usize = 64 * 1024 * 1024;
-/// Chunks of at most [`REPL_RECV_BUFFER_BYTES`] a replica reads from its
-/// link ahead of applying them while it streams (6O-H): 64 MiB. The link is
-/// read concurrently with applying, so a replica catching up after a full
-/// synchronization holds the backlog here rather than in the primary's
+/// Bytes a replica reads from its link ahead of applying them while it
+/// streams (6O-H): 64 MiB. The link is read concurrently with applying, so
+/// a replica catching up after a full synchronization, or paused by its own
+/// checkpoint, holds the backlog here rather than in the primary's
 /// per-replica queue, which is 8 MiB by default and filled in well under a
 /// second at 100k expiring writes per second (a stream with one `DEL` per
 /// expired key carries about 1.45× the bytes). Together with the read-ahead
 /// above, at most 128 MiB per link. Past it, the replica stops reading, as
 /// it did before, and the primary's queue decides.
-const REPL_RECV_QUEUE_CHUNKS: usize = 1024;
+///
+/// Counted in bytes (6O-I10). It was 1,024 chunks, 64 MiB only if every
+/// read filled [`REPL_RECV_BUFFER_BYTES`]; a reader keeping up reads a few
+/// KiB at a time, so it held a few MiB, under a second of a 1,840 tx/s
+/// stream, and a replica checkpoint of a second or two overflowed the
+/// primary's queue: a disconnect, then a full sync.
+const REPL_RECV_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+/// What each queued chunk is charged beyond its bytes, so a stream of tiny
+/// reads cannot queue millions of allocations within the byte budget.
+const REPL_RECV_CHUNK_OVERHEAD: usize = 64;
 /// Frames a replica applies before yielding, so its link reader runs even
 /// when every frame applies without waiting.
 const REPL_APPLY_YIELD_FRAMES: u32 = 64;
@@ -3158,36 +3167,16 @@ where
     // read-ahead, which is chained in front so no byte is stranded.
     //
     // The link is read concurrently with applying (6O-H): a reader fills a
-    // bounded queue of chunks while frames apply, so a replica catching up
-    // keeps the primary's queue to it drained. Both run in this task, under
+    // queue of chunks, bounded in bytes (6O-I10), while frames apply, so a
+    // replica catching up, or paused by its checkpoint, keeps the primary's
+    // queue to it drained. Both run in this task, under
     // `select!`; the applier yields every few frames so the reader runs.
-    let (mut rd, mut wr) = tokio::io::split(socket);
-    let (chunks, received) = mpsc::channel(REPL_RECV_QUEUE_CHUNKS);
+    let (rd, mut wr) = tokio::io::split(socket);
+    let (chunks, received) = mpsc::unbounded_channel();
+    let budget = Arc::new(tokio::sync::Semaphore::new(REPL_RECV_QUEUE_BYTES));
     let link = &state.replicas.link;
-    let reader = async move {
-        let mut buf = vec![0u8; REPL_RECV_BUFFER_BYTES];
-        loop {
-            let chunk = match rd.read(&mut buf).await {
-                Ok(0) => Err(std::io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "the primary closed the replication link",
-                )),
-                Ok(n) => {
-                    link.io();
-                    Ok(buf[..n].to_vec())
-                }
-                Err(error) => Err(error),
-            };
-            let last = chunk.is_err();
-            if chunks.send(chunk).await.is_err() || last {
-                break;
-            }
-        }
-        // Done reading; the applier ends the link once it reaches the
-        // failure queued above.
-        std::future::pending::<()>().await;
-    };
-    let mut rd = ChunkReader::new(read_ahead, received);
+    let reader = read_link(rd, chunks, Arc::clone(&budget), || link.io());
+    let mut rd = ChunkReader::new(read_ahead, received, budget);
     let apply = async {
         let mut since_yield = 0u32;
         let mut groups = GroupAssembler::new(with_txn);
@@ -3239,21 +3228,81 @@ where
     }
 }
 
+/// A replica's link reader: reads `rd` into chunks queued on `chunks`,
+/// within `budget` bytes not yet consumed by [`ChunkReader`] (6O-I10,
+/// [`REPL_RECV_QUEUE_BYTES`]). Room for a whole read is reserved before
+/// reading, so what is queued never exceeds the budget; the unused part of
+/// the reservation is returned once the read's size is known. A read that
+/// ends the link (end of stream, an error) is queued too, and is the last.
+/// Never completes: once it has queued the failure, the applier ends the
+/// link when it reaches it.
+async fn read_link<R>(
+    mut rd: R,
+    chunks: mpsc::UnboundedSender<std::io::Result<Vec<u8>>>,
+    budget: Arc<tokio::sync::Semaphore>,
+    on_io: impl Fn(),
+) where
+    R: AsyncRead + Unpin,
+{
+    const RESERVE: usize = REPL_RECV_BUFFER_BYTES + REPL_RECV_CHUNK_OVERHEAD;
+    let mut buf = vec![0u8; REPL_RECV_BUFFER_BYTES];
+    loop {
+        // Waits while the applier is that far behind: the replica stops
+        // reading, as it did before, and the primary's queue decides.
+        let Ok(reserved) = budget.acquire_many(RESERVE as u32).await else {
+            break;
+        };
+        reserved.forget();
+        let chunk = match rd.read(&mut buf).await {
+            Ok(0) => Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "the primary closed the replication link",
+            )),
+            Ok(n) => {
+                on_io();
+                Ok(buf[..n].to_vec())
+            }
+            Err(error) => Err(error),
+        };
+        budget.add_permits(RESERVE - chunk.as_ref().map_or(0, |c| recv_charge(c.len())));
+        let last = chunk.is_err();
+        if chunks.send(chunk).is_err() || last {
+            break;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// What a queued chunk of `len` bytes counts against the receive budget.
+fn recv_charge(len: usize) -> usize {
+    len + REPL_RECV_CHUNK_OVERHEAD
+}
+
 /// The replication stream as received by a replica's link reader: what a
 /// full sync read ahead, then the chunks the reader queued, in order. Each
-/// chunk is dropped once consumed.
+/// chunk is dropped once consumed, and its charge returned to the receive
+/// budget (the read-ahead was never charged).
 struct ChunkReader {
     chunk: Vec<u8>,
     at: usize,
-    received: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    /// What `chunk` counts against `budget`; 0 for the read-ahead.
+    charged: usize,
+    received: mpsc::UnboundedReceiver<std::io::Result<Vec<u8>>>,
+    budget: Arc<tokio::sync::Semaphore>,
 }
 
 impl ChunkReader {
-    fn new(read_ahead: Vec<u8>, received: mpsc::Receiver<std::io::Result<Vec<u8>>>) -> Self {
+    fn new(
+        read_ahead: Vec<u8>,
+        received: mpsc::UnboundedReceiver<std::io::Result<Vec<u8>>>,
+        budget: Arc<tokio::sync::Semaphore>,
+    ) -> Self {
         ChunkReader {
             chunk: read_ahead,
             at: 0,
+            charged: 0,
             received,
+            budget,
         }
     }
 
@@ -3275,6 +3324,7 @@ impl AsyncRead for ChunkReader {
             match this.received.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(chunk))) => {
+                    this.charged = recv_charge(chunk.len());
                     this.chunk = chunk;
                     this.at = 0;
                 }
@@ -3293,9 +3343,10 @@ impl AsyncRead for ChunkReader {
         this.at += n;
         if this.at == this.chunk.len() {
             // Release the chunk (the read-ahead can be 64 MiB) as soon as
-            // it is consumed.
+            // it is consumed, and its charge with it.
             this.chunk = Vec::new();
             this.at = 0;
+            this.budget.add_permits(std::mem::take(&mut this.charged));
         }
         Poll::Ready(Ok(()))
     }
@@ -4677,5 +4728,111 @@ mod group_table_tests {
             stream.backlog.groups.len() < 20,
             "group table bounded with it"
         );
+    }
+}
+
+/// 6O-I10: a replica's receive queue is bounded by bytes, not by chunks.
+#[cfg(test)]
+mod recv_budget_6oi10_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    const RESERVE: usize = REPL_RECV_BUFFER_BYTES + REPL_RECV_CHUNK_OVERHEAD;
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// A paused applier (nothing consumed) and a primary that writes in
+    /// small pieces, as a reader keeping up sees them: the reader must
+    /// keep reading past 1,024 chunks, the old bound, while the bytes stay
+    /// far inside the budget. With the old bound the writer stalled after
+    /// 1,024 chunks plus the pipe, and the primary's queue overflowed.
+    #[tokio::test]
+    async fn a_paused_replica_keeps_reading_small_chunks_within_the_byte_budget() {
+        // 128-byte pipe: every read is at most 128 bytes.
+        let (mut primary, replica) = tokio::io::duplex(128);
+        let (chunks, mut received) = mpsc::unbounded_channel();
+        let budget = Arc::new(tokio::sync::Semaphore::new(REPL_RECV_QUEUE_BYTES));
+        let reader = tokio::spawn(read_link(replica, chunks, Arc::clone(&budget), || {}));
+        let data = pattern(400_000);
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            for piece in data.chunks(100) {
+                primary.write_all(piece).await.unwrap();
+            }
+        })
+        .await
+        .expect("the reader stopped reading while the applier was paused");
+        // Everything written is queued, unconsumed.
+        let mut queued = Vec::new();
+        let mut count = 0usize;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while queued.len() < data.len() {
+            match tokio::time::timeout_at(deadline, received.recv()).await {
+                Ok(Some(Ok(chunk))) => {
+                    count += 1;
+                    queued.extend_from_slice(&chunk);
+                }
+                other => panic!("queue ended early: {other:?}"),
+            }
+        }
+        assert_eq!(queued, data);
+        assert!(
+            count > 1024,
+            "{count} chunks: the test must exceed the old bound"
+        );
+        reader.abort();
+    }
+
+    /// Past the budget the reader stops (the primary's queue then decides,
+    /// as before); consuming the queue returns the budget and reading
+    /// resumes, with every byte delivered once, in order.
+    #[tokio::test]
+    async fn the_reader_stops_at_the_budget_and_resumes_as_chunks_are_consumed() {
+        let (mut primary, replica) = tokio::io::duplex(REPL_RECV_BUFFER_BYTES);
+        let (chunks, received) = mpsc::unbounded_channel();
+        let limit = 2 * RESERVE;
+        let budget = Arc::new(tokio::sync::Semaphore::new(limit));
+        let reader = tokio::spawn(read_link(replica, chunks, Arc::clone(&budget), || {}));
+        let data = pattern(4 * 1024 * 1024);
+        let sent = data.clone();
+        let writer = tokio::spawn(async move {
+            primary.write_all(&sent).await.unwrap();
+            primary.shutdown().await.unwrap();
+            primary
+        });
+        // Not consumed: the reader holds at most the budget, so the writer
+        // cannot finish 4 MiB through a 64 KiB pipe.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!writer.is_finished(), "the reader read past its budget");
+        assert!(budget.available_permits() <= limit);
+        // The applier catches up: every byte, in order, then the end.
+        let mut rd = ChunkReader::new(Vec::new(), received, Arc::clone(&budget));
+        let mut got = vec![0u8; data.len()];
+        tokio::time::timeout(std::time::Duration::from_secs(20), rd.read_exact(&mut got))
+            .await
+            .expect("reading stalled after the queue was consumed")
+            .unwrap();
+        assert_eq!(got, data);
+        let _primary = writer.await.unwrap();
+        let mut one = [0u8; 1];
+        let end = rd.read_exact(&mut one).await.unwrap_err();
+        assert_eq!(end.kind(), ErrorKind::UnexpectedEof);
+        reader.abort();
+    }
+
+    /// The read-ahead of a full sync is chained in front and never charged:
+    /// consuming it returns nothing to the budget.
+    #[tokio::test]
+    async fn the_read_ahead_is_delivered_first_and_not_charged() {
+        let (chunks, received) = mpsc::unbounded_channel();
+        let budget = Arc::new(tokio::sync::Semaphore::new(1000));
+        chunks.send(Ok(b"world".to_vec())).unwrap();
+        let mut rd = ChunkReader::new(b"hello ".to_vec(), received, Arc::clone(&budget));
+        let mut got = [0u8; 11];
+        rd.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello world");
+        // Only the queued chunk's charge came back.
+        assert_eq!(budget.available_permits(), 1000 + recv_charge(5));
     }
 }
